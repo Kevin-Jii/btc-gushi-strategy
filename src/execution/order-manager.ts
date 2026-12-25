@@ -3,8 +3,8 @@
  * 管理订单创建、执行和追踪
  */
 
-import type { StrategyAction } from "../strategy/core/strategy-types.js";
-import type { AggregatedSignal } from "../signal/signal-types.js";
+import type { StrategyAction } from "../strategies/core/strategy-types.js";
+import type { AggregatedSignal } from "../strategies/signal/signal-types.js";
 
 /**
  * 订单类型

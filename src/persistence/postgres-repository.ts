@@ -1,15 +1,21 @@
+/**
+ * PostgreSQL 仓储：订单/AI审核/快照/绩效的落库与查询，SQL 全参数化。
+ *  * 主要 class：PostgresRepository，工厂见 PostgresRepositoryFactory；未启用时上层降级内存运行。
+ */
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool, type PoolConfig } from "pg";
 import type { AiReviewQuery, PersistedAiReview, PersistedAiReviewRecord, PersistedOrder, PersistedTradeOutcomeReview, OrderQuery, StrategyMonitorSnapshot, StrategyPerformance, TradingPersistence } from "./persistence-types.js";
 
-function finiteNumber(value: string | number | null | undefined): number {
+
+export class PostgresRepository implements TradingPersistence {
+  /** 数据库 numeric 字段可能是字符串，统一转有限数，异常值按 0 处理避免 NaN 污染统计。 */
+  private static finiteNumber(value: string | number | null | undefined): number {
   const parsed = Number(value ?? 0);
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-export class PostgresRepository implements TradingPersistence {
   private readonly pool: Pool;
 
   public constructor(config: PoolConfig) {
@@ -85,7 +91,7 @@ export class PostgresRepository implements TradingPersistence {
     const values: unknown[] = []; const where = strategyId ? "WHERE strategy_id = $1" : "";
     if (strategyId) values.push(strategyId); values.push(bounded);
     const result = await this.pool.query(`SELECT * FROM ai_trade_outcome_reviews ${where} ORDER BY reviewed_at DESC LIMIT $${values.length}`, values);
-    return result.rows.map((row) => ({ id: Number(row.id), strategyId: String(row.strategy_id), symbol: String(row.symbol), interval: String(row.candle_interval), entryOrderId: String(row.entry_order_id), exitOrderId: String(row.exit_order_id), entryPrice: finiteNumber(row.entry_price), exitPrice: finiteNumber(row.exit_price), quantity: finiteNumber(row.quantity), realizedProfit: finiteNumber(row.realized_profit), realizedProfitPercent: finiteNumber(row.realized_profit_percent), review: row.review }));
+    return result.rows.map((row) => ({ id: Number(row.id), strategyId: String(row.strategy_id), symbol: String(row.symbol), interval: String(row.candle_interval), entryOrderId: String(row.entry_order_id), exitOrderId: String(row.exit_order_id), entryPrice: PostgresRepository.finiteNumber(row.entry_price), exitPrice: PostgresRepository.finiteNumber(row.exit_price), quantity: PostgresRepository.finiteNumber(row.quantity), realizedProfit: PostgresRepository.finiteNumber(row.realized_profit), realizedProfitPercent: PostgresRepository.finiteNumber(row.realized_profit_percent), review: row.review }));
   }
 
   public async loadRecentOrders(limit = 100): Promise<PersistedOrder[]> {
@@ -107,11 +113,11 @@ export class PostgresRepository implements TradingPersistence {
       strategyName: String(row.strategy_name), strategyVersion: String(row.strategy_version),
       platform: String(row.platform), mode: String(row.trading_mode), symbol: String(row.symbol),
       interval: String(row.candle_interval), side: row.side as "BUY" | "SELL",
-      quantity: finiteNumber(row.quantity), price: finiteNumber(row.price), reason: String(row.reason),
+      quantity: PostgresRepository.finiteNumber(row.quantity), price: PostgresRepository.finiteNumber(row.price), reason: String(row.reason),
       executedAt: new Date(row.executed_at).getTime(),
       ...(row.entry_order_id ? { entryOrderId: String(row.entry_order_id) } : {}),
-      ...(row.realized_profit !== null ? { realizedProfit: finiteNumber(row.realized_profit) } : {}),
-      ...(row.realized_profit_percent !== null ? { realizedProfitPercent: finiteNumber(row.realized_profit_percent) } : {}),
+      ...(row.realized_profit !== null ? { realizedProfit: PostgresRepository.finiteNumber(row.realized_profit) } : {}),
+      ...(row.realized_profit_percent !== null ? { realizedProfitPercent: PostgresRepository.finiteNumber(row.realized_profit_percent) } : {}),
     }));
   }
 
@@ -128,7 +134,7 @@ export class PostgresRepository implements TradingPersistence {
       id: Number(row.id), strategyId: String(row.strategy_id), strategyName: String(row.strategy_name), strategyVersion: String(row.strategy_version),
       platform: String(row.platform), mode: String(row.trading_mode), symbol: String(row.symbol), interval: String(row.candle_interval),
       input: { symbol: String(row.symbol), platform: String(row.platform), mode: String(row.trading_mode), candle: row.market_context.candle, recentCandles: row.market_context.recentCandles, evaluation: row.strategy_signal, position: row.market_context.position },
-      result: { generatedAt: new Date(row.generated_at).getTime(), recommendation: row.recommendation, confidence: finiteNumber(row.confidence), ruleStatus: row.rule_status, positionSizingApproved: true, allowEntry: Boolean(row.allow_entry), model: String(row.model), source: row.source, summary: String(row.summary), evidence: row.evidence, risks: row.risks, invalidation: String(row.invalidation) },
+      result: { generatedAt: new Date(row.generated_at).getTime(), recommendation: row.recommendation, confidence: PostgresRepository.finiteNumber(row.confidence), ruleStatus: row.rule_status, positionSizingApproved: true, allowEntry: Boolean(row.allow_entry), model: String(row.model), source: row.source, summary: String(row.summary), evidence: row.evidence, risks: row.risks, invalidation: String(row.invalidation) },
       generatedAt: new Date(row.generated_at).getTime(),
     }));
   }
@@ -142,9 +148,9 @@ export class PostgresRepository implements TradingPersistence {
       COUNT(*) FILTER (WHERE side = 'SELL')::int AS completed_trades
       FROM strategy_orders ${filter} GROUP BY strategy_id`, values);
     return result.rows.map((row) => ({ strategyId: String(row.strategy_id),
-      realizedProfit: finiteNumber(row.realized_profit),
-      realizedProfitPercent: finiteNumber(row.realized_profit_percent),
-      completedTrades: finiteNumber(row.completed_trades) }));
+      realizedProfit: PostgresRepository.finiteNumber(row.realized_profit),
+      realizedProfitPercent: PostgresRepository.finiteNumber(row.realized_profit_percent),
+      completedTrades: PostgresRepository.finiteNumber(row.completed_trades) }));
   }
 
   public async close(): Promise<void> {
@@ -152,10 +158,18 @@ export class PostgresRepository implements TradingPersistence {
   }
 }
 
-export function createPostgresRepository(env: NodeJS.ProcessEnv): PostgresRepository | null {
+/**
+ * PostgreSQL 仓储工厂：按环境变量决定是否启用持久化；未启用返回 null，
+ * 调用方据此降级为纯内存运行，不影响交易主流程。
+ */
+export class PostgresRepositoryFactory {
+public static createPostgresRepository(env: NodeJS.ProcessEnv): PostgresRepository | null {
   if ((env.POSTGRES_ENABLED ?? "true").toLowerCase() === "false") return null;
   const connectionString = env.DATABASE_URL?.trim();
   if (!connectionString) throw new Error("缺少 DATABASE_URL；如需关闭 PostgreSQL 持久化，请设置 POSTGRES_ENABLED=false");
   const ssl = (env.POSTGRES_SSL ?? "false").toLowerCase() === "true" ? { rejectUnauthorized: false } : undefined;
   return new PostgresRepository({ connectionString, ...(ssl ? { ssl } : {}), max: Number(env.POSTGRES_POOL_MAX ?? 10) });
 }
+}
+
+export const createPostgresRepository = PostgresRepositoryFactory.createPostgresRepository;

@@ -4,18 +4,29 @@
  */
 
 import { IndicatorEngine } from "../core/indicator-engine.js";
-import { MACalculator, EMACalculator, BIASCalculator } from "../core/ma-calculator.js";
-import { RSICalculator, MACDCalculator, BollingerCalculator } from "../core/rsi-calculator.js";
-import { VolumeMACalculator, SupportCalculator, ResistanceCalculator, ATRCalculator } from "../core/volume-calculator.js";
+import { MACalculator } from "../core/ma-calculator.js";
+import { EMACalculator } from "../core/ema-calculator.js";
+import { BIASCalculator } from "../core/bias-calculator.js";
+import { RSICalculator } from "../core/rsi-calculator.js";
+import { MACDCalculator } from "../core/macd-calculator.js";
+import { BollingerCalculator } from "../core/bollinger-calculator.js";
+import { VolumeMACalculator } from "../core/volume-calculator.js";
+import { SupportCalculator } from "../core/support-calculator.js";
+import { ResistanceCalculator } from "../core/resistance-calculator.js";
+import { ATRCalculator } from "../core/atr-calculator.js";
 import type { Candle } from "../../data/types.js";
 import type { StrategyConfig } from "../../config/strategy.config.js";
 
 // ============ 示例 1：基础指标计算 ============
 
 /**
+ * 指标引擎示例：演示计算器直用、引擎组合与多周期用法；仅示例，不参与实盘/回测。
+ */
+export class IndicatorDemo {
+/**
  * 使用 IndicatorEngine 计算所有指标
  */
-export function exampleEngineBasic(): void {
+public static exampleEngineBasic(): void {
   // 模拟 K 线数据
   const candles: Candle[] = [
     { timestamp: 1000, open: 100, high: 105, low: 98, close: 103, volume: 1000 },
@@ -74,7 +85,7 @@ export function exampleEngineBasic(): void {
 /**
  * 直接使用指标计算器
  */
-export function exampleCalculatorDirect(): void {
+public static exampleCalculatorDirect(): void {
   const closes = [100, 102, 105, 103, 107, 110, 108, 112, 115, 113, 117, 120];
 
   // MA 计算器
@@ -111,7 +122,7 @@ export function exampleCalculatorDirect(): void {
 /**
  * 从 StrategyConfig 创建指标引擎
  */
-export function exampleFromStrategyConfig(): void {
+public static exampleFromStrategyConfig(): void {
   const strategyConfig: StrategyConfig = {
     fastMA: 20,
     midMA: 60,
@@ -144,7 +155,7 @@ export function exampleFromStrategyConfig(): void {
 /**
  * 计算特定指标组合
  */
-export function exampleCustomCombo(): void {
+public static exampleCustomCombo(): void {
   const candles: Candle[] = [];
   const basePrice = 50000;
   for (let i = 0; i < 100; i++) {
@@ -186,7 +197,7 @@ export function exampleCustomCombo(): void {
 /**
  * 多时间周期指标对比
  */
-export function exampleMultiTimeframe(): void {
+public static exampleMultiTimeframe(): void {
   // 模拟 1h 数据
   const hourlyCandles: Candle[] = [];
   for (let i = 0; i < 200; i++) {
@@ -232,19 +243,22 @@ export function exampleMultiTimeframe(): void {
 }
 
 // 运行所有示例
-export function runAllExamples(): void {
+public static runAllExamples(): void {
   console.log("=== 示例 1: 基础指标计算 ===");
-  exampleEngineBasic();
+  IndicatorDemo.exampleEngineBasic();
 
   console.log("\n=== 示例 2: 直接使用计算器 ===");
-  exampleCalculatorDirect();
+  IndicatorDemo.exampleCalculatorDirect();
 
   console.log("\n=== 示例 3: 从策略配置创建 ===");
-  exampleFromStrategyConfig();
+  IndicatorDemo.exampleFromStrategyConfig();
 
   console.log("\n=== 示例 4: 自定义指标组合 ===");
-  exampleCustomCombo();
+  IndicatorDemo.exampleCustomCombo();
 
   console.log("\n=== 示例 5: 多时间周期分析 ===");
-  exampleMultiTimeframe();
+  IndicatorDemo.exampleMultiTimeframe();
 }
+}
+
+export const runAllExamples = IndicatorDemo.runAllExamples;

@@ -15,7 +15,11 @@ import { LiveTrader } from "./live/live-trader.js";
 import { createPlatformRuntime } from "./exchange/platform-factory.js";
 import { createLangChainAdvisorConfig, LangChainAdvisor } from "./ai/langchain-advisor.js";
 
-function optionalNumber(value: string | undefined): number | undefined {
+/**
+ * 命令行应用：回测入口与 OKX demo/live 启动装配。live 模式的安全确认在配置层校验，此处不绕过。
+ */
+export class CliApplication {
+private static optionalNumber(value: string | undefined): number | undefined {
   if (value === undefined || value.trim() === "") return undefined;
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) throw new Error(`Invalid numeric environment value: ${value}`);
@@ -23,7 +27,7 @@ function optionalNumber(value: string | undefined): number | undefined {
 }
 
 /** 运行命令行回测，同时导出以便进行轻量级集成测试。 */
-export function main(argv: string[] = process.argv): number {
+public static main(argv: string[] = process.argv): number {
   const inputPath = argv[2] ?? process.env.CANDLES_CSV;
   if (!inputPath || inputPath === "--help" || inputPath === "-h") {
     logger.info("Usage: npm run backtest -- data/btc-usdt/BTCUSDT-1d.csv");
@@ -33,9 +37,9 @@ export function main(argv: string[] = process.argv): number {
   try {
     const candles = loadCandlesFromCsv(path.resolve(inputPath));
     const backtestOptions: Parameters<typeof runBacktest>[1] = {};
-    const initialCapital = optionalNumber(process.env.INITIAL_CAPITAL);
-    const feeRate = optionalNumber(process.env.FEE_RATE);
-    const positionFraction = optionalNumber(process.env.POSITION_FRACTION);
+    const initialCapital = CliApplication.optionalNumber(process.env.INITIAL_CAPITAL);
+    const feeRate = CliApplication.optionalNumber(process.env.FEE_RATE);
+    const positionFraction = CliApplication.optionalNumber(process.env.POSITION_FRACTION);
     if (initialCapital !== undefined) backtestOptions.initialCapital = initialCapital;
     if (feeRate !== undefined) backtestOptions.feeRate = feeRate;
     if (positionFraction !== undefined) backtestOptions.positionFraction = positionFraction;
@@ -55,7 +59,7 @@ export function main(argv: string[] = process.argv): number {
 }
 
 /** 启动 OKX 现货策略 */
-export async function runOkxCommand(mode?: "demo" | "live"): Promise<void> {
+public static async runOkxCommand(mode?: "demo" | "live"): Promise<void> {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     TRADING_PLATFORM: "okx",
@@ -73,7 +77,7 @@ export async function runOkxCommand(mode?: "demo" | "live"): Promise<void> {
     mode: runtime.mode,
     adoptExistingPosition: env.OKX_ADOPT_EXISTING_POSITION === "true",
   });
-  const historyLimit = optionalNumber(env.OKX_HISTORY_LIMIT) ?? 300;
+  const historyLimit = CliApplication.optionalNumber(env.OKX_HISTORY_LIMIT) ?? 300;
   if (!Number.isInteger(historyLimit) || historyLimit < 130 || historyLimit > 1000) {
     throw new Error("OKX_HISTORY_LIMIT must be an integer between 130 and 1000");
   }
@@ -86,18 +90,22 @@ export async function runOkxCommand(mode?: "demo" | "live"): Promise<void> {
   process.once("SIGINT", () => { void shutdown(); });
   process.once("SIGTERM", () => { void shutdown(); });
 }
+}
+
+export const main = CliApplication.main;
+export const runOkxCommand = CliApplication.runOkxCommand;
 
 // 被测试或仪表盘导入时，不要自动运行 CLI。
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const command = process.argv[2];
   if (command === "okx" || command === "okx-demo" || command === "okx-live") {
     const mode = command === "okx-demo" ? "demo" : command === "okx-live" ? "live" : undefined;
-    void runOkxCommand(mode).catch((error: unknown) => {
+    void CliApplication.runOkxCommand(mode).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       logger.error(message);
       process.exitCode = 1;
     });
   } else {
-    process.exitCode = main();
+    process.exitCode = CliApplication.main();
   }
 }

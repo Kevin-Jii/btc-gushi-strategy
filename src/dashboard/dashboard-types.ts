@@ -1,3 +1,6 @@
+/**
+ * 仪表盘状态类型：策略摘要、订单、活动与整体状态快照结构。供 DashboardRuntime 组装、前端消费。
+ */
 import type { AccountBalance, ExchangePosition, SpotInstrument } from "../exchange/trading-types.js";
 import type { Candle, Position } from "../data/types.js";
 import type { LiveTraderAction } from "../live/live-trader.js";

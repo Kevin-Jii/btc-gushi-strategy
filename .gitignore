@@ -2,4 +2,6 @@ node_modules/
 dist/
 web/dist/
 .env
+.idea
 *.log
+.claude

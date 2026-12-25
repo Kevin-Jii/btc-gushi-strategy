@@ -17,5 +17,5 @@
     "jsx": "react-jsx",
     "types": ["vite/client"]
   },
-  "include": ["web"]
+  "include": ["web/main.tsx", "web/admin"]
 }

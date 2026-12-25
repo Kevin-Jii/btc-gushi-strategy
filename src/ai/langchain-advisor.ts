@@ -1,3 +1,8 @@
+/**
+ * LangChain AI 审核器：结构化输出复核策略信号、交易结果复盘与问答。
+ *  * 主要 class：LangChainAdvisor。AI 无下单工具，veto 模式只否决入场，止损与确定性退出始终优先；
+ *  * 模型失败降级为 HOLD/UNCERTAIN，不阻塞确定性策略。配置见 langchain-advisor-config.ts。
+ */
 import { ChatPromptTemplate } from "@langchain/core/prompts";
 import { ChatOpenAI } from "@langchain/openai";
 import { z } from "zod";
@@ -6,6 +11,13 @@ import type {
   AiReviewInput,
   AiValidation,
 } from "./ai-types.js";
+import {
+  sanitizeModelValidation,
+  type LangChainAdvisorConfig,
+} from "./langchain-advisor-config.js";
+
+export { createLangChainAdvisorConfig, sanitizeModelValidation } from "./langchain-advisor-config.js";
+export type { LangChainAdvisorConfig } from "./langchain-advisor-config.js";
 
 const outcomeSchema = z.object({
   outcome: z.enum(["WIN", "LOSS", "BREAKEVEN"]),
@@ -32,71 +44,6 @@ const validationSchema = z.object({
 });
 
 type ModelValidation = z.infer<typeof validationSchema>;
-
-/** 模型常用 0 表示“不提供建议”；将无效仓位值移除，再由严格 schema 校验其余字段。 */
-export function sanitizeModelValidation(value: unknown): unknown {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
-  const output = { ...(value as Record<string, unknown>) };
-  const margin = Number(output.recommendedMargin);
-  const contracts = Number(output.recommendedContracts);
-  const leverage = Number(output.recommendedLeverage);
-  if (!Number.isFinite(margin) || margin <= 0) delete output.recommendedMargin;
-  if (!Number.isFinite(contracts) || contracts <= 0) delete output.recommendedContracts;
-  if (!Number.isInteger(leverage) || leverage < 1 || leverage > 100) delete output.recommendedLeverage;
-  if (output.positionSizingApproved === true && (!output.recommendedMargin || !output.recommendedContracts || !output.recommendedLeverage)) output.positionSizingApproved = false;
-  return output;
-}
-
-export interface LangChainAdvisorConfig {
-  enabled: boolean;
-  decisionMode: AiDecisionMode;
-  apiKey: string;
-  model: string;
-  baseUrl?: string;
-  minIntervalMs: number;
-  minConfidence: number;
-}
-
-function numberEnv(value: string | undefined, fallback: number): number {
-  if (!value || value.trim() === "") return fallback;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-/** 从环境变量创建 LangChain 审核器；没有模型密钥时保持关闭，不影响原策略。 */
-export function createLangChainAdvisorConfig(
-  env: NodeJS.ProcessEnv = process.env,
-): LangChainAdvisorConfig {
-  const apiKey = (
-    env.LANGCHAIN_OPENAI_API_KEY ??
-    env.OPENAI_API_KEY ??
-    ""
-  ).trim();
-  const requestedMode = (env.LANGCHAIN_DECISION_MODE ?? "advisory")
-    .trim()
-    .toLowerCase();
-  const decisionMode: AiDecisionMode =
-    requestedMode === "veto" ? "veto" : "advisory";
-  const enabled = env.LANGCHAIN_ENABLED === "true" && apiKey !== "";
-  const minConfidence = Math.min(
-    1,
-    Math.max(0, numberEnv(env.LANGCHAIN_MIN_CONFIDENCE, 0.7)),
-  );
-  return {
-    enabled,
-    decisionMode,
-    apiKey,
-    model: (env.LANGCHAIN_MODEL ?? "gpt-4o-mini").trim(),
-    ...(env.LANGCHAIN_BASE_URL?.trim()
-      ? { baseUrl: env.LANGCHAIN_BASE_URL.trim() }
-      : {}),
-    minIntervalMs: Math.max(
-      0,
-      numberEnv(env.LANGCHAIN_MIN_INTERVAL_MS, 15 * 60 * 1000),
-    ),
-    minConfidence,
-  };
-}
 
 /** 使用 LangChain 结构化输出持续复核策略，不直接拥有下单工具。 */
 export class LangChainAdvisor {

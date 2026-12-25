@@ -21,7 +21,11 @@ export interface PlatformRuntime {
 }
 
 /** 创建 OKX 交易所客户端 */
-export function createPlatformRuntime(
+/**
+ * 交易所平台工厂：按环境装配 OKX 运行时（客户端+配置+交易对参数），供 CLI 与仪表盘共用。
+ */
+export class PlatformFactory {
+public static createPlatformRuntime(
   env: NodeJS.ProcessEnv = process.env,
   strategy: StrategyConfig,
 ): PlatformRuntime {
@@ -37,3 +41,6 @@ export function createPlatformRuntime(
     positionFraction: config.positionFraction,
   };
 }
+}
+
+export const createPlatformRuntime = PlatformFactory.createPlatformRuntime;

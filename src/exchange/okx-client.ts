@@ -1,47 +1,55 @@
+/**
+ * OKX 客户端：REST 签名请求、行情/账户/下单/查单与持仓同步。
+ *  * 主要 class：OkxClient。幂等口径：每单带 clOrdId，响应异常先查单对账绝不盲重试；
+ *  * 平仓带 reduceOnly 且按交易所实际持仓封顶；WebSocket 见 OkxWebSocketConnector，代理见 ProxySupport。
+ */
 import { createHmac } from "node:crypto";
 import WebSocket from "ws";
 import type { Candle } from "../data/types.js";
 import type { AccountBalance, ExchangePosition, OrderFill, SpotInstrument, SymbolRules, TradingClient, UserDataEvent } from "./trading-types.js";
 import type { OkxConfig } from "./okx-config.js";
+import { logger } from "../utils/logger.js";
+import { describeProxy, httpsRequestText } from "../utils/proxy.js";
+import { OkxWebSocketConnector } from "./okx-websocket.js";
+import { ChartInterval } from "./interval.js";
 
 type JsonRecord = Record<string, unknown>;
-const asNumber = (value: unknown, fallback = 0): number => {
+/** OKX REST/WebSocket 适配层，使用 OKX V5 签名接口并保持与策略层相同的交易契约。 */
+export class OkxClient implements TradingClient {
+private static asNumber(value: unknown, fallback = 0): number {
   const parsed = typeof value === "number" ? value : Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
 };
 
-function intervalToBar(interval: string): string {
-  const known: Record<string, string> = { "5m": "5m", "15m": "15m", "1h": "1H", "1d": "1D", "1w": "1W", "1M": "1M", "1y": "1Y" };
-  return known[interval] ?? interval;
+private static intervalToBar(interval: string): string {
+  return ChartInterval.toBar(interval);
 }
 
-function intervalMilliseconds(interval: string): number {
-  const match = interval.toLowerCase().match(/^(\d+)(m|h|d|w)$/);
-  if (!match) return 24 * 60 * 60 * 1000;
-  const amount = Number(match[1]);
-  const unit = match[2];
-  const multiplier = unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : unit === "d" ? 86_400_000 : 604_800_000;
-  return amount * multiplier;
+private static intervalMilliseconds(interval: string): number {
+  // 大小写敏感：1m=分钟、1M=月；旧实现 toLowerCase 会把月线算成 1 分钟。
+  return ChartInterval.milliseconds(interval);
 }
 
-function baseAsset(instId: string, quoteAsset: string): string {
+private static baseAsset(instId: string, quoteAsset: string): string {
   return instId.endsWith(`-${quoteAsset}`) ? instId.slice(0, -(quoteAsset.length + 1)) : instId.split("-")[0] ?? "BTC";
 }
 
-/** OKX REST/WebSocket 适配层，使用 OKX V5 签名接口并保持与策略层相同的交易契约。 */
-export class OkxClient implements TradingClient {
+
   public interval: string;
   private readonly restBase = "https://www.okx.com";
   private readonly baseAssetName: string;
 
+  private readonly websocket: OkxWebSocketConnector;
+
   public constructor(private readonly config: OkxConfig) {
+    this.websocket = new OkxWebSocketConnector(config);
     this.interval = config.interval;
-    this.baseAssetName = baseAsset(config.instId, config.quoteAsset);
+    this.baseAssetName = OkxClient.baseAsset(config.instId, config.quoteAsset);
   }
 
   public setInterval(interval: string): void {
     this.interval = interval;
-    this.config.bar = intervalToBar(interval);
+    this.config.bar = OkxClient.intervalToBar(interval);
   }
 
   public async getSpotInstruments(quoteAsset?: string): Promise<SpotInstrument[]> {
@@ -57,11 +65,11 @@ export class OkxClient implements TradingClient {
         baseAsset: String(row.baseCcy ?? symbol.split("-")[0] ?? ""),
         quoteAsset: quote,
         state,
-        tickSize: asNumber(row.tickSz),
-        quantityStep: asNumber(row.lotSz ?? row.minSz),
-        minQuantity: asNumber(row.minSz),
-        minNotional: asNumber(row.minSz),
-        contractValue: this.config.instrumentType === "SWAP" ? asNumber(row.ctVal, 1) : 1,
+        tickSize: OkxClient.asNumber(row.tickSz),
+        quantityStep: OkxClient.asNumber(row.lotSz ?? row.minSz),
+        minQuantity: OkxClient.asNumber(row.minSz),
+        minNotional: OkxClient.asNumber(row.minSz),
+        contractValue: this.config.instrumentType === "SWAP" ? OkxClient.asNumber(row.ctVal, 1) : 1,
       }];
     }).sort((left, right) => left.symbol.localeCompare(right.symbol));
   }
@@ -69,18 +77,18 @@ export class OkxClient implements TradingClient {
   public async getSymbolRules(symbol: string): Promise<SymbolRules> {
     const response = await this.publicRequest("/api/v5/public/instruments", { instType: this.config.instrumentType, instId: symbol });
     const row = this.firstRow(response);
-    const quantityStep = asNumber(row.lotSz ?? row.minSz, 0);
+    const quantityStep = OkxClient.asNumber(row.lotSz ?? row.minSz, 0);
     if (quantityStep <= 0) throw new Error(`OKX returned no valid lot size for ${symbol}`);
     return {
       symbol,
       baseAsset: String(row.baseCcy ?? this.baseAssetName),
       quoteAsset: String(row.quoteCcy ?? this.config.quoteAsset),
       quantityStep,
-      minQuantity: asNumber(row.minSz),
-      maxQuantity: asNumber(row.maxLmtSz ?? row.maxMktSz, Number.POSITIVE_INFINITY),
-      priceTick: asNumber(row.tickSz),
+      minQuantity: OkxClient.asNumber(row.minSz),
+      maxQuantity: OkxClient.asNumber(row.maxLmtSz ?? row.maxMktSz, Number.POSITIVE_INFINITY),
+      priceTick: OkxClient.asNumber(row.tickSz),
       minNotional: 0,
-      contractValue: this.config.instrumentType === "SWAP" ? asNumber(row.ctVal, 1) : 1,
+      contractValue: this.config.instrumentType === "SWAP" ? OkxClient.asNumber(row.ctVal, 1) : 1,
     };
   }
 
@@ -88,14 +96,18 @@ export class OkxClient implements TradingClient {
     if (this.config.instrumentType !== "SWAP") return [];
     const response = await this.privateRequest("GET", "/api/v5/account/positions", undefined, { instType: "SWAP", ...(symbol ? { instId: symbol } : {}) });
     const rows = Array.isArray(response.data) ? response.data as JsonRecord[] : [];
+    if (rows.length === 0) return [];
+    // positions 接口不返回 ctVal，必须从 instruments 规则取，否则数量会差 contractValue 倍。
+    const rules = await this.getSymbolRules(symbol ?? this.config.instId);
+    const contractValue = Math.max(rules.contractValue ?? 1, 1e-12);
     return rows.flatMap((row): ExchangePosition[] => {
-      const rawQuantity = asNumber(row.pos);
+      const rawQuantity = OkxClient.asNumber(row.pos);
       if (rawQuantity === 0) return [];
-      const quantity = Math.abs(rawQuantity) * Math.max(asNumber(row.ctVal, 1), 1e-12);
+      const quantity = Math.abs(rawQuantity) * contractValue;
       const side = String(row.posSide ?? "net") === "short" || (String(row.posSide ?? "net") === "net" && rawQuantity < 0) ? "short" : "long";
-      const entryPrice = asNumber(row.avgPx ?? row.openAvgPx);
-      const markPrice = asNumber(row.markPx ?? row.last);
-      return [{ symbol: String(row.instId ?? symbol ?? this.config.instId), side, quantity, entryPrice, markPrice, unrealizedProfit: asNumber(row.upl), leverage: asNumber(row.lever, 1), marginMode: String(row.mgnMode ?? "cross"), ...(asNumber(row.liqPx) > 0 ? { liquidationPrice: asNumber(row.liqPx) } : {}), updatedAt: asNumber(row.uTime, Date.now()) }];
+      const entryPrice = OkxClient.asNumber(row.avgPx ?? row.openAvgPx);
+      const markPrice = OkxClient.asNumber(row.markPx ?? row.last);
+      return [{ symbol: String(row.instId ?? symbol ?? this.config.instId), side, quantity, entryPrice, markPrice, unrealizedProfit: OkxClient.asNumber(row.upl), leverage: OkxClient.asNumber(row.lever, 1), marginMode: String(row.mgnMode ?? "cross"), ...(OkxClient.asNumber(row.liqPx) > 0 ? { liquidationPrice: OkxClient.asNumber(row.liqPx) } : {}), updatedAt: OkxClient.asNumber(row.uTime, Date.now()) }];
     });
   }
 
@@ -106,13 +118,13 @@ export class OkxClient implements TradingClient {
     return details.flatMap((row) => {
       const asset = String(row.ccy ?? "");
       if (!asset) return [];
-      return [{ asset, free: asNumber(row.availBal ?? row.cashBal), locked: asNumber(row.frozenBal) }];
+      return [{ asset, free: OkxClient.asNumber(row.availBal ?? row.cashBal), locked: OkxClient.asNumber(row.frozenBal) }];
     });
   }
 
   public async getLatestPrice(symbol: string): Promise<number> {
     const ticker = await this.publicRequest("/api/v5/market/ticker", { instId: symbol });
-    const price = asNumber(this.firstRow(ticker).last);
+    const price = OkxClient.asNumber(this.firstRow(ticker).last);
     if (price <= 0) throw new Error(`OKX returned no latest price for ${symbol}`);
     return price;
   }
@@ -128,163 +140,168 @@ export class OkxClient implements TradingClient {
     if (this.config.instrumentType === "SPOT") return this.placeMarketOrder(symbol, "buy", quoteOrderQty, "quote_ccy");
     const rules = await this.getSymbolRules(symbol);
     const price = await this.getLatestPrice(symbol);
+    // quoteOrderQty 语义：永续=保证金金额，名义金额=保证金×杠杆；现货=花费金额。
     const contracts = requestedContracts === undefined
-      ? Math.floor((quoteOrderQty / Math.max(price, 1)) / Math.max(rules.contractValue ?? 1, 1e-12))
+      ? Math.floor((quoteOrderQty * Math.max(_leverage ?? 1, 1) / Math.max(price, 1)) / Math.max(rules.contractValue ?? 1, 1e-12))
       : Math.floor(requestedContracts / Math.max(rules.quantityStep, 1e-12)) * rules.quantityStep;
     const impliedMargin = contracts * Math.max(rules.contractValue ?? 1, 1e-12) * price / Math.max(_leverage ?? 1, 1);
     if (requestedContracts !== undefined && impliedMargin > quoteOrderQty * 1.02) throw new Error(`合约张数与保证金/杠杆不匹配：${contracts} 张约需 ${impliedMargin.toFixed(4)} ${this.config.quoteAsset} 保证金，但本次仅授权 ${quoteOrderQty.toFixed(4)}`);
     if (contracts < rules.minQuantity) throw new Error(`合约张数不足最小下单量：${contracts} < ${rules.minQuantity}`);
     if (contracts > rules.maxQuantity) throw new Error(`合约张数超过交易所上限：${contracts} > ${rules.maxQuantity}`);
-    const fill = await this.placeMarketOrder(symbol, "buy", contracts, "base_ccy");
-    return { ...fill, executedQuantity: fill.executedQuantity * Math.max(rules.contractValue ?? 1, 1e-12) };
+    return this.placeMarketOrder(symbol, "buy", contracts, "base_ccy");
   }
 
   public async marketSell(symbol: string, quantity: number): Promise<OrderFill> {
     if (quantity <= 0) throw new Error("Sell quantity must be positive");
     if (this.config.instrumentType === "SPOT") return this.placeMarketOrder(symbol, "sell", quantity, "base_ccy");
     const rules = await this.getSymbolRules(symbol);
-    const contracts = Math.floor((quantity / Math.max(rules.contractValue ?? 1, 1e-12)) / Math.max(rules.quantityStep, 1e-12)) * rules.quantityStep;
-    if (contracts < rules.minQuantity) throw new Error(`合约张数不足最小下单量：${contracts} < ${rules.minQuantity}`);
-    const fill = await this.placeMarketOrder(symbol, "sell", contracts, "base_ccy");
-    return { ...fill, executedQuantity: fill.executedQuantity * Math.max(rules.contractValue ?? 1, 1e-12) };
+    const contractValue = Math.max(rules.contractValue ?? 1, 1e-12);
+    let contracts = Math.floor((quantity / contractValue) / Math.max(rules.quantityStep, 1e-12)) * rules.quantityStep;
+    // 平仓数量以交易所实际多头持仓封顶，并带 reduceOnly，杜绝卖超反手开空。
+    const positions = await this.getPositions(symbol);
+    const longQuantity = positions.find((item) => item.symbol === symbol && item.side === "long")?.quantity ?? 0;
+    const maxContracts = Math.floor((longQuantity / contractValue) / Math.max(rules.quantityStep, 1e-12)) * rules.quantityStep;
+    contracts = Math.min(contracts, maxContracts);
+    if (contracts < rules.minQuantity) throw new Error(`无可平多头持仓或张数不足最小下单量：${contracts} < ${rules.minQuantity}`);
+    return this.placeMarketOrder(symbol, "sell", contracts, "base_ccy", true);
   }
 
   public async getOrder(symbol: string, orderId: string): Promise<OrderFill> {
     const response = await this.privateRequest("GET", "/api/v5/trade/order", undefined, { instId: symbol, ordId: orderId });
     const row = this.firstRow(response);
-    const quantity = asNumber(row.accFillSz);
+    let quantity = OkxClient.asNumber(row.accFillSz);
+    if (this.config.instrumentType === "SWAP") {
+      const rules = await this.getSymbolRules(symbol);
+      quantity *= Math.max(rules.contractValue ?? 1, 1e-12);
+    }
     return {
       orderId: String(row.ordId ?? orderId),
       status: String(row.state ?? "unknown").toUpperCase(),
       executedQuantity: quantity,
-      averagePrice: asNumber(row.avgPx ?? row.fillPx),
-      transactTime: asNumber(row.uTime ?? row.cTime, Date.now()),
+      averagePrice: OkxClient.asNumber(row.avgPx ?? row.fillPx),
+      transactTime: OkxClient.asNumber(row.uTime ?? row.cTime, Date.now()),
     };
   }
 
   public async loadCandles(symbol: string, interval: string, limit = 500): Promise<Candle[]> {
-    const bar = this.config.bar || interval;
+    // bar 必须由本次请求的 interval 推导，不能用 config.bar——切换预加载时它还是旧周期。
+    const bar = ChartInterval.toBar(interval);
     const response = await this.publicRequest("/api/v5/market/candles", { instId: symbol, bar, limit: String(Math.min(limit, 300)) });
     const rows = Array.isArray(response.data) ? response.data as unknown[][] : [];
-    const duration = intervalMilliseconds(interval);
+    const duration = OkxClient.intervalMilliseconds(interval);
     return rows.flatMap((row): Candle[] => {
       if (row.length < 6) return [];
-      const timestamp = asNumber(row[0]);
+      const timestamp = OkxClient.asNumber(row[0]);
       const closeTime = timestamp + duration - 1;
       if (closeTime >= Date.now()) return [];
-      return [{ timestamp, closeTime, open: asNumber(row[1]), high: asNumber(row[2]), low: asNumber(row[3]), close: asNumber(row[4]), volume: asNumber(row[5]) }];
+      return [{ timestamp, closeTime, open: OkxClient.asNumber(row[1]), high: OkxClient.asNumber(row[2]), low: OkxClient.asNumber(row[3]), close: OkxClient.asNumber(row[4]), volume: OkxClient.asNumber(row[5]) }];
     }).sort((left, right) => left.timestamp - right.timestamp);
   }
 
-  public async subscribeKlines(symbol: string, interval: string, onCandle: (candle: Candle) => void | Promise<void>): Promise<() => Promise<void>> {
-    const socket = this.openSocket("public");
-    await this.waitForOpen(socket);
-    const channel = `candle${this.config.bar || interval}`;
-    socket.send(JSON.stringify({ op: "subscribe", args: [{ channel, instId: symbol }] }));
-    const listener = (raw: WebSocket.RawData): void => {
-      const message = this.parse(raw);
+  public async subscribeKlines(symbol: string, interval: string, onCandle: (candle: Candle) => void | Promise<void>, onConnectionChange?: (connected: boolean) => void): Promise<() => Promise<void>> {
+    const channel = `candle${ChartInterval.toBar(interval)}`;
+    return this.websocket.connectWithReconnect("public", async (socket) => {
+      socket.send(JSON.stringify({ op: "subscribe", args: [{ channel, instId: symbol }] }));
+    }, (raw) => {
+      const message = this.websocket.parse(raw);
       if (message?.arg && (message.arg as JsonRecord).channel === channel && Array.isArray(message.data)) {
         const row = (message.data as unknown[][])[0];
         if (!row) return;
-        const timestamp = asNumber(row[0]);
+        const timestamp = OkxClient.asNumber(row[0]);
         const isClosed = String(row[8] ?? "0") === "1";
-        void onCandle({ timestamp, isClosed, closeTime: timestamp + intervalMilliseconds(interval) - 1, open: asNumber(row[1]), high: asNumber(row[2]), low: asNumber(row[3]), close: asNumber(row[4]), volume: asNumber(row[5]) });
+        void onCandle({ timestamp, isClosed, closeTime: timestamp + OkxClient.intervalMilliseconds(interval) - 1, open: OkxClient.asNumber(row[1]), high: OkxClient.asNumber(row[2]), low: OkxClient.asNumber(row[3]), close: OkxClient.asNumber(row[4]), volume: OkxClient.asNumber(row[5]) });
       }
-    };
-    socket.on("message", listener);
-    return async () => {
-      socket.off("message", listener);
-      if (socket.readyState === WebSocket.OPEN) socket.close();
-    };
+    }, onConnectionChange);
   }
 
-  public async subscribeUserData(onEvent: (event: UserDataEvent) => void | Promise<void>): Promise<() => Promise<void>> {
-    const socket = this.openSocket("private");
-    await this.waitForOpen(socket);
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    const sign = createHmac("sha256", this.config.apiSecret).update(`${timestamp}GET/users/self/verify`).digest("base64");
-    socket.send(JSON.stringify({ op: "login", args: [{ apiKey: this.config.apiKey, passphrase: this.config.passphrase, timestamp, sign }] }));
-    await this.waitForMessage(socket, (message) => message.event === "login" && message.code === "0");
-    socket.send(JSON.stringify({ op: "subscribe", args: [{ channel: "orders", instType: this.config.instrumentType }, { channel: "account" }] }));
-    const listener = (raw: WebSocket.RawData): void => {
-      const message = this.parse(raw);
+  public async subscribeUserData(onEvent: (event: UserDataEvent) => void | Promise<void>, onConnectionChange?: (connected: boolean) => void): Promise<() => Promise<void>> {
+    return this.websocket.connectWithReconnect("private", async (socket) => {
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const sign = createHmac("sha256", this.config.apiSecret).update(`${timestamp}GET/users/self/verify`).digest("base64");
+      socket.send(JSON.stringify({ op: "login", args: [{ apiKey: this.config.apiKey, passphrase: this.config.passphrase, timestamp, sign }] }));
+      await this.websocket.waitForMessage(socket, (message) => message.event === "login" && message.code === "0");
+      socket.send(JSON.stringify({ op: "subscribe", args: [{ channel: "orders", instType: this.config.instrumentType }, { channel: "account" }] }));
+    }, (raw) => {
+      const message = this.websocket.parse(raw);
       const arg = message?.arg as JsonRecord | undefined;
       const row = (Array.isArray(message?.data) ? message.data[0] : undefined) as JsonRecord | undefined;
       if (!row || !arg || arg.channel !== "orders") return;
       const event: UserDataEvent = {
         ...(typeof row.instId === "string" ? { symbol: row.instId } : {}),
         ...(typeof row.state === "string" ? { orderStatus: row.state.toUpperCase() } : {}),
-        executedQty: asNumber(row.fillSz ?? row.accFillSz),
-        price: 0,
+        ...(typeof row.ordId === "string" ? { orderId: row.ordId } : {}),
+        ...(typeof row.side === "string" ? { side: row.side } : {}),
+        executedQty: OkxClient.asNumber(row.accFillSz ?? row.fillSz),
+        price: OkxClient.asNumber(row.avgPx ?? row.fillPx),
       };
       void onEvent(event);
-    };
-    socket.on("message", listener);
-    return async () => {
-      socket.off("message", listener);
-      if (socket.readyState === WebSocket.OPEN) socket.close();
-    };
+    }, onConnectionChange);
   }
 
-  private async placeMarketOrder(symbol: string, side: "buy" | "sell", size: number, targetCurrency: "quote_ccy" | "base_ccy"): Promise<OrderFill> {
-    const response = await this.privateRequest("POST", "/api/v5/trade/order", {
-      instId: symbol, tdMode: this.config.instrumentType === "SWAP" ? "cross" : "cash", side, ordType: "market", sz: String(size), ...(this.config.instrumentType === "SPOT" ? { tgtCcy: targetCurrency } : { posSide: "net" }),
-    });
-    const row = this.firstRow(response);
-    const orderId = String(row.ordId ?? "");
-    if (!orderId || String(row.sCode ?? "0") !== "0") throw new Error(`OKX order rejected: ${String(row.sMsg ?? "unknown error")}`);
+  private orderSequence = 0;
+
+  private async placeMarketOrder(symbol: string, side: "buy" | "sell", size: number, targetCurrency: "quote_ccy" | "base_ccy", reduceOnly = false): Promise<OrderFill> {
+    this.orderSequence += 1;
+    const clOrdId = `btc${Date.now().toString(36)}${this.orderSequence.toString(36)}${side === "buy" ? "b" : "s"}`.slice(0, 32);
+    let orderId = "";
+    try {
+      const response = await this.privateRequest("POST", "/api/v5/trade/order", {
+        instId: symbol, tdMode: this.config.instrumentType === "SWAP" ? "cross" : "cash", side, ordType: "market", sz: String(size), clOrdId, ...(this.config.instrumentType === "SPOT" ? { tgtCcy: targetCurrency } : { posSide: "net", ...(reduceOnly ? { reduceOnly: true } : {}) }),
+      });
+      const row = this.firstRow(response);
+      orderId = String(row.ordId ?? "");
+      if (!orderId || String(row.sCode ?? "0") !== "0") throw new Error(`OKX order rejected: ${String(row.sMsg ?? "unknown error")}`);
+    } catch (error) {
+      // 结果未知（超时/断网）时先按 clOrdId 查单对账，确认订单不存在才抛错，绝不盲目重试下单。
+      const existing = await this.findOrderByClOrdId(symbol, clOrdId).catch(() => null);
+      if (!existing) throw error;
+      logger.warn(`下单响应异常但订单已存在（clOrdId=${clOrdId}），按查单结果处理`);
+      orderId = existing.orderId;
+      if (existing.executedQuantity > 0 && (existing.status === "FILLED" || existing.status === "CANCELED")) return existing;
+    }
     let fill = await this.getOrder(symbol, orderId);
-    for (let attempt = 0; attempt < 5 && fill.executedQuantity <= 0; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 300));
+    for (let attempt = 0; attempt < 20 && fill.status !== "FILLED" && fill.status !== "CANCELED"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
       fill = await this.getOrder(symbol, orderId);
     }
     return fill;
   }
 
-  private openSocket(kind: "public" | "private"): WebSocket {
-    const host = this.config.mode === "demo" ? "wspap.okx.com" : "ws.okx.com";
-    const socket = new WebSocket(`wss://${host}:8443/ws/v5/${kind}`, this.config.mode === "demo" ? { headers: { "x-simulated-trading": "1" } } : undefined);
-    socket.on("error", () => undefined);
-    return socket;
-  }
-
-  private waitForOpen(socket: WebSocket): Promise<void> {
-    if (socket.readyState === WebSocket.OPEN) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      const onOpen = (): void => { cleanup(); resolve(); };
-      const onError = (error: Error): void => { cleanup(); reject(error); };
-      const cleanup = (): void => { socket.off("open", onOpen); socket.off("error", onError); };
-      socket.once("open", onOpen);
-      socket.once("error", onError);
-    });
-  }
-
-  private waitForMessage(socket: WebSocket, predicate: (message: JsonRecord) => boolean): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const onMessage = (raw: WebSocket.RawData): void => {
-        const message = this.parse(raw);
-        if (message && predicate(message)) { cleanup(); resolve(); }
-        else if (message?.event === "error") { cleanup(); reject(new Error(`OKX WebSocket login failed: ${String(message.msg ?? "unknown error")}`)); }
-      };
-      const onError = (error: Error): void => { cleanup(); reject(error); };
-      const cleanup = (): void => { socket.off("message", onMessage); socket.off("error", onError); };
-      socket.on("message", onMessage);
-      socket.once("error", onError);
-    });
-  }
-
-  private parse(raw: WebSocket.RawData): JsonRecord | null {
+  private async findOrderByClOrdId(symbol: string, clOrdId: string): Promise<OrderFill | null> {
     try {
-      const parsed: unknown = JSON.parse(raw.toString());
-      return typeof parsed === "object" && parsed !== null ? parsed as JsonRecord : null;
+      const response = await this.privateRequest("GET", "/api/v5/trade/order", undefined, { instId: symbol, clOrdId });
+      const row = this.firstRow(response);
+      if (!row.ordId) return null;
+      return this.getOrder(symbol, String(row.ordId));
     } catch {
       return null;
     }
   }
 
+  /**
+   * 公开接口请求（交易规则/行情/K线，均为幂等 GET）：网络/TLS 类错误自动退避重试，
+   * 覆盖启动瞬间代理未就绪、切节点、隧道被重置等抖动；4xx 业务错误（如 401 Key 问题）
+   * 重试无意义，直接抛。私有接口（尤其下单 POST）不走这里，防重复下单。
+   */
   private async publicRequest(endpoint: string, params: Record<string, string>): Promise<JsonRecord> {
     const query = new URLSearchParams(params).toString();
-    return this.request(`${endpoint}?${query}`, "GET");
+    const target = `${endpoint}?${query}`;
+    const delaysMs = [1_000, 2_000, 4_000, 8_000];
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= delaysMs.length; attempt += 1) {
+      try {
+        return await this.request(target, "GET");
+      } catch (error) {
+        lastError = error;
+        const message = error instanceof Error ? error.message : String(error);
+        // 只有 request() 标记的网络类错误才重试；HTTP/API 业务错误立即失败。
+        if (!message.startsWith("OKX 网络请求失败") || attempt === delaysMs.length) throw error;
+        const delay = delaysMs[attempt] ?? 8_000;
+        logger.warn(`OKX 公开接口第 ${attempt + 1} 次失败，${delay}ms 后重试（共 ${delaysMs.length + 1} 次）：${message}`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+    throw lastError;
   }
 
   private async privateRequest(method: "GET" | "POST", endpoint: string, body?: JsonRecord, params?: Record<string, string>): Promise<JsonRecord> {
@@ -298,14 +315,15 @@ export class OkxClient implements TradingClient {
   private async request(endpoint: string, method: "GET" | "POST", body = "", authHeaders: Record<string, string> = {}): Promise<JsonRecord> {
     const headers: Record<string, string> = { "Content-Type": "application/json", ...authHeaders };
     if (this.config.mode === "demo") headers["x-simulated-trading"] = "1";
-    let response: Response;
+    let response;
     try {
-      response = await fetch(`${this.restBase}${endpoint}`, { method, headers, ...(method === "POST" ? { body } : {}) });
+      response = await httpsRequestText(`${this.restBase}${endpoint}`, method, headers, method === "POST" ? body : "", 10_000);
     } catch (error) {
-      throw new Error(`OKX 网络请求失败：${this.restBase}${endpoint}；${error instanceof Error ? error.message : String(error)}`);
+      // 报错带链路信息：走没走代理、代理 host:port（脱敏）、目标 URL，一眼分清代理问题还是代码问题。
+      throw new Error(`OKX 网络请求失败：${this.restBase}${endpoint}；链路=${describeProxy()}；原因=${error instanceof Error ? error.message : String(error)}`);
     }
-    if (!response.ok) throw new Error(`OKX HTTP ${response.status}: ${await response.text()}`);
-    const data = await response.json() as JsonRecord;
+    if (response.status < 200 || response.status >= 300) throw new Error(`OKX HTTP ${response.status}: ${response.text}`);
+    const data = JSON.parse(response.text) as JsonRecord;
     if (String(data.code ?? "0") !== "0") throw new Error(`OKX API ${String(data.code)}: ${String(data.msg ?? "unknown error")}`);
     const rows = Array.isArray(data.data) ? data.data as JsonRecord[] : [];
     const failed = rows.find((row) => String(row.sCode ?? "0") !== "0");

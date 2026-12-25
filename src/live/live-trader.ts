@@ -1,69 +1,28 @@
+/**
+ * 实盘交易器：收盘 K 线触发策略评估、AI 审核、串行锁下单、止损与持仓同步。
+ *  * 主要 class：LiveTrader。口径：只吃已收盘 K 线；先评估止损再更新峰值；
+ *  * 手动/自动共用串行锁防并发重复下单；订单状态以交易所返回为准。
+ */
 import type { StrategyConfig } from "../config/strategy.config.js";
 import type { Candle, GushiBuySignal, Position, StrategySignal as DataStrategySignal } from "../data/types.js";
 import { evaluateRiskExit, RiskManager } from "../risk/risk-manager.js";
-import { StrategyEngine } from "../strategy/strategy.js";
 import type { TradingClient } from "../exchange/trading-types.js";
 import { OrderExecutor } from "../exchange/order-executor.js";
 import { logger } from "../utils/logger.js";
-import type { StrategyEvaluation } from "../strategy/strategy.js";
-import { evaluateMacdKdj, shouldBuy as shouldBuyMacdKdj, shouldSell as shouldSellMacdKdj } from "../strategy/macd-kdj/macd-kdj-rules.js";
-import { defaultMacdKdjConfig } from "../strategy/macd-kdj/macd-kdj-config.js";
-import type { MacdKdjSnapshot } from "../strategy/macd-kdj/macd-kdj-types.js";
+import type { StrategyEvaluation } from "../strategies/strategy.js";
+import { defaultMacdKdjConfig } from "../strategies/macd-kdj/macd-kdj-config.js";
 import type { AiReviewInput, AiValidation } from "../ai/ai-types.js";
 import { LangChainAdvisor } from "../ai/langchain-advisor.js";
+import type { LiveTraderAction, LiveTraderOptions, LiveTraderStatus } from "./live-trader-types.js";
+import { TradeLock } from "../utils/trade-lock.js";
+import { LiveStrategyEvaluator } from "./live-strategy-evaluator.js";
+import { ChartInterval } from "../exchange/interval.js";
 
-export interface LiveTraderAction {
-  strategyId: "gushi-ma" | "macd-kdj-momentum";
-  exchangeOrderId: string;
-  side: "BUY" | "SELL";
-  quantity: number;
-  price: number;
-  reason: string;
-  timestamp: number;
-  entryOrderId?: string;
-  realizedProfit?: number;
-  realizedProfitPercent?: number;
-}
-
-export interface LiveTraderStatus {
-  position: Position | null;
-  latestCandle: Candle | null;
-  latestEvaluation: StrategyEvaluation | null;
-  candleCount: number;
-  lastAction: LiveTraderAction | null;
-  lastCandleTimestamp: number;
-  marketConnected: boolean;
-  userDataConnected: boolean;
-  recentCandles: Candle[];
-  aiValidation: AiValidation | null;
-  aiHistory: AiValidation[];
-  enabledStrategyIds: Array<"gushi-ma" | "macd-kdj-momentum">;
-  positionStrategyId: "gushi-ma" | "macd-kdj-momentum" | null;
-  strategyEvaluations: Partial<Record<"gushi-ma" | "macd-kdj-momentum", StrategyEvaluation>>;
-}
-
-export interface LiveTraderOptions {
-  config: StrategyConfig;
-  symbol: string;
-  quoteAsset: string;
-  positionFraction: number;
-  /** 可选的 LangChain 审核器；未配置时不影响确定性策略。 */
-  aiAdvisor?: LangChainAdvisor;
-  platform?: string;
-  mode?: string;
-  adoptExistingPosition?: boolean;
-  /** 自动合约交易使用的杠杆，默认 3 倍。 */
-  autoLeverage?: number;
-  onUpdate?: (status: LiveTraderStatus) => void | Promise<void>;
-  onOrder?: (action: LiveTraderAction) => void | Promise<void>;
-  getRecentOrders?: () => AiReviewInput["recentOrders"];
-  onAiReview?: (input: AiReviewInput, result: AiValidation) => void | Promise<void>;
-}
+export type { LiveTraderAction, LiveTraderOptions, LiveTraderStatus } from "./live-trader-types.js";
 
 /** 将回测策略接到交易所收盘 K 线，订单状态仍以交易所返回为准。 */
 export class LiveTrader {
-  private strategy: StrategyEngine;
-  private executor: OrderExecutor;
+    private executor: OrderExecutor;
   private readonly riskManager = new RiskManager();
   private currentSymbol: string;
   private currentQuoteAsset: string;
@@ -72,6 +31,7 @@ export class LiveTrader {
   private stopMarketStream: (() => Promise<void>) | null = null;
   private stopUserStream: (() => Promise<void>) | null = null;
   private lastCandleTimestamp = 0;
+  private lastEvaluatedCandleTimestamp = 0;
   private latestCandle: Candle | null = null;
   private latestEvaluation: StrategyEvaluation | null = null;
   private lastAction: LiveTraderAction | null = null;
@@ -86,32 +46,74 @@ export class LiveTrader {
   private readonly enabledStrategyIds = new Set<"gushi-ma" | "macd-kdj-momentum">();
   private readonly strategyEvaluations: Partial<Record<"gushi-ma" | "macd-kdj-momentum", StrategyEvaluation>> = {};
   private positionStrategyId: "gushi-ma" | "macd-kdj-momentum" | null = null;
-  private latestMacdKdj: MacdKdjSnapshot | null = null;
+  private readonly tradeLock = new TradeLock();
+  /** 周期/交易对切换串行链：连点或并发请求排队执行，防两路 start 交错、流泄漏。 */
+  private switchChain: Promise<void> = Promise.resolve();
+  private readonly evaluator: LiveStrategyEvaluator;
+
+  /** 交易串行锁入口：手动/自动/平仓排队执行，杜绝并发重复下单。 */
+  private withTradeLock<T>(operation: () => Promise<T>): Promise<T> {
+    return this.tradeLock.run(operation);
+  }
 
   public constructor(
     private readonly client: TradingClient,
     private readonly options: LiveTraderOptions,
   ) {
-    this.strategy = new StrategyEngine(options.config);
+    this.evaluator = new LiveStrategyEvaluator(options.config);
     this.currentSymbol = options.symbol;
     this.currentQuoteAsset = options.quoteAsset;
     this.executor = new OrderExecutor(client, this.currentSymbol);
   }
 
-  /** 切换交易对；会重置该交易对的行情和本地策略状态。 */
-  public async switchInterval(interval: string, historyLimit = 300): Promise<void> {
-    const normalized = interval.trim();
-    if (this.enabledStrategyIds.has("macd-kdj-momentum") && !/^(5m|15m)$/.test(normalized)) throw new Error("MACD + KDJ 策略只支持 5m 或 15m 周期");
-    if (!/^(5m|15m|1h|1d|1w|1M|1y)$/.test(normalized)) throw new Error("Unsupported chart interval");
+  /** 切换 K 线周期（含 1m）；串行执行，失败回滚到原周期，不留半死状态。 */
+  public switchInterval(interval: string, historyLimit = ChartInterval.HISTORY_LIMIT): Promise<void> {
+    const run = this.switchChain.then(() => this.switchIntervalLocked(interval, historyLimit));
+    // 链上吞掉单次失败，避免一次切换报错堵死后续切换；错误仍抛给本次调用方。
+    this.switchChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private async switchIntervalLocked(interval: string, historyLimit: number): Promise<void> {
+    // 先校验再动任何状态：非法周期直接明确报错，旧行情流保持不动。
+    const normalized = ChartInterval.normalize(interval);
+    if (this.enabledStrategyIds.has("macd-kdj-momentum") && !/^(5m|15m)$/.test(normalized)) throw new Error("MACD + KDJ 策略只支持 5m 或 15m 周期，请先停用该策略再切换");
+    const previousInterval = this.client.interval ?? "1d";
+    if (normalized === previousInterval && this.stopMarketStream) return;
+    // 预加载新周期历史：拉不到就报错且不拆旧流（旧实现先拆流清数据、失败后界面全空）。
+    try {
+      await this.client.loadCandles(this.currentSymbol, normalized, historyLimit);
+    } catch (error) {
+      throw new Error(`切换到 ${normalized} 失败：加载历史 K 线出错（${error instanceof Error ? error.message : String(error)}），已保留原周期 ${previousInterval}`);
+    }
+    try {
+      await this.restartStreams(normalized, historyLimit);
+    } catch (error) {
+      // 新周期启动失败则回滚原周期，尽量恢复行情；回滚也失败时把两个错误都报清。
+      try {
+        await this.restartStreams(previousInterval, historyLimit);
+      } catch (rollbackError) {
+        throw new Error(`切换到 ${normalized} 失败（${error instanceof Error ? error.message : String(error)}），且回滚 ${previousInterval} 也失败（${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}），请重启后端`);
+      }
+      throw new Error(`切换到 ${normalized} 失败（${error instanceof Error ? error.message : String(error)}），已回滚原周期 ${previousInterval}`);
+    }
+  }
+
+  /** 拆旧行情/用户流并按新周期重建；用户流必须一起拆，否则每次切换泄漏一条。 */
+  private async restartStreams(interval: string, historyLimit: number): Promise<void> {
     if (this.stopMarketStream) await this.stopMarketStream();
+    if (this.stopUserStream) await this.stopUserStream();
     this.stopMarketStream = null;
+    this.stopUserStream = null;
     this.marketConnected = false;
-    this.client.setInterval?.(normalized);
-    this.strategy = new StrategyEngine(this.options.config);
+    this.userDataConnected = false;
+    this.client.setInterval?.(interval);
+    this.evaluator.reset(this.options.config);
     this.candles.length = 0;
     this.latestCandle = null;
     this.latestEvaluation = null;
     this.lastCandleTimestamp = 0;
+    this.lastEvaluatedCandleTimestamp = 0;
     await this.start(historyLimit);
   }
 
@@ -126,12 +128,13 @@ export class LiveTrader {
     this.marketConnected = false;
     this.currentSymbol = nextSymbol;
     this.currentQuoteAsset = nextSymbol.split("-")[1] ?? this.currentQuoteAsset;
-    this.strategy = new StrategyEngine(this.options.config);
+    this.evaluator.reset(this.options.config);
     this.executor = new OrderExecutor(this.client, nextSymbol);
     this.candles.length = 0;
     this.latestCandle = null;
     this.latestEvaluation = null;
     this.lastCandleTimestamp = 0;
+    this.lastEvaluatedCandleTimestamp = 0;
     this.position = null;
     this.entryOrderId = null;
     this.manualReviewFingerprint = null;
@@ -169,6 +172,10 @@ export class LiveTrader {
   }
 
   public async manualBuy(input: { leverage: number; marginAmount: number; contracts?: number }): Promise<void> {
+    return this.withTradeLock(() => this.manualBuyLocked(input));
+  }
+
+  private async manualBuyLocked(input: { leverage: number; marginAmount: number; contracts?: number }): Promise<void> {
     if (this.position) throw new Error("当前已有持仓，不能重复买入");
     if (this.options.aiAdvisor?.enabled && (this.manualReviewFingerprint !== JSON.stringify(input) || !this.manualReviewResult || this.manualReviewResult.source === "error" || !this.manualReviewResult.positionSizingApproved)) throw new Error("本次下单参数尚未通过 AI 仓位审核，已阻止手动下单");
     if (!Number.isInteger(input.leverage) || input.leverage < 1 || input.leverage > 100) throw new Error("杠杆必须是 1 到 100 的整数");
@@ -177,8 +184,10 @@ export class LiveTrader {
   }
 
   public async manualSell(): Promise<void> {
-    if (!this.position) throw new Error("当前没有可卖出的持仓");
-    await this.closePosition("manual-sell");
+    return this.withTradeLock(async () => {
+      if (!this.position) throw new Error("当前没有可卖出的持仓");
+      await this.closePosition("manual-sell");
+    });
   }
 
   /** 手动审核最近一根已收盘 K 线，不触发下单。 */
@@ -209,13 +218,14 @@ export class LiveTrader {
       if (macdKdj) this.strategyEvaluations["macd-kdj-momentum"] = macdKdj;
       this.latestEvaluation = gushi ?? macdKdj;
       this.lastCandleTimestamp = Math.max(this.lastCandleTimestamp, candle.timestamp);
+      this.lastEvaluatedCandleTimestamp = Math.max(this.lastEvaluatedCandleTimestamp, candle.timestamp);
       this.latestCandle = candle;
     }
     const latest = history.at(-1);
     if (latest && this.options.adoptExistingPosition) await this.syncExistingPosition(latest.close);
 
     try {
-      this.stopMarketStream = await this.client.subscribeKlines(this.currentSymbol, this.client.interval ?? "1d", (candle) => this.onClosedCandle(candle));
+      this.stopMarketStream = await this.client.subscribeKlines(this.currentSymbol, this.client.interval ?? "1d", (candle) => this.onClosedCandle(candle), (connected) => { this.marketConnected = connected; this.emitUpdate(); });
       this.marketConnected = true;
     } catch (error) {
       throw new Error(`建立行情 WebSocket 订阅失败：${error instanceof Error ? error.message : String(error)}`);
@@ -226,7 +236,7 @@ export class LiveTrader {
         if (event.symbol === this.currentSymbol && event.orderStatus === "FILLED") {
           void this.refreshPositionFromBalance();
         }
-      });
+      }, (connected) => { this.userDataConnected = connected; this.emitUpdate(); });
       this.userDataConnected = true;
     } catch (error) {
       // 行情流仍然可以驱动策略；用户流失败时定期通过 REST 读取余额，避免整个进程退出。
@@ -238,32 +248,28 @@ export class LiveTrader {
     this.emitUpdate();
   }
 
+  /** 委托评估器对单策略做收盘评估；口径见 LiveStrategyEvaluator。 */
   private processStrategyCandle(strategyId: "gushi-ma" | "macd-kdj-momentum", candle: Candle): StrategyEvaluation | null {
-    if (strategyId === "gushi-ma") return this.strategy.process(candle);
-    const snapshot = evaluateMacdKdj([...this.candles], defaultMacdKdjConfig);
-    this.latestMacdKdj = snapshot;
-    if (!snapshot) return null;
-    const buy = shouldBuyMacdKdj(snapshot, defaultMacdKdjConfig);
-    const sell = shouldSellMacdKdj(snapshot);
-    const signal = { buy: buy ? "MACD_KDJ_BUY" : null, sell: sell ? "MACD_KDJ_EXIT" : null, ...(buy ? { buyReason: `MACD/KDJ 共振评分 ${snapshot.score}/10` } : {}), ...(sell ? { sellReason: "MACD 动能衰竭并跌破 EMA20" } : {}) } as unknown as DataStrategySignal;
-    return { context: { currentPrice: candle.close, prevClose: candle.close, prev2Close: candle.close, prevOpen: candle.open, prevLow: candle.low, prevHigh: candle.high, ma20: snapshot.ema20, ma60: snapshot.ema20, ma120: snapshot.ema20, prevMA60: snapshot.ema20, ma60_3: snapshot.ema20, ma60_4: snapshot.ema20, ma60_5: snapshot.ema20, ma60_6: snapshot.ema20, prevBias60: 0, bias60: 0, volumeConfirm: snapshot.volumeConfirmed, resistance: candle.high, support: candle.low }, signal, trendFilter: snapshot.hardConditions.emaTrend, entrySignal: buy };
+    return this.evaluator.process(strategyId, candle, this.candles);
   }
 
   /** 处理一根已收盘 K 线；未收盘更新不会进入策略。 */
   public async onClosedCandle(candle: Candle): Promise<void> {
-    // OKX 推送的是同一根 K 线的增量；未收盘更新只刷新价格和图表，不触发策略或下单。
+    if (candle.timestamp < this.lastCandleTimestamp) return;
     if (candle.timestamp === this.lastCandleTimestamp) {
+      // 同一根 K 线的增量更新：刷新当前蜡烛；若这是收盘确认（isClosed 由 false 变 true）且尚未评估过，必须触发策略。
       const lastIndex = this.candles.length - 1;
       if (this.candles[lastIndex]?.timestamp === candle.timestamp) this.candles[lastIndex] = candle;
+      else this.candles.push(candle);
       this.latestCandle = candle;
-      // 增量行情只更新当前蜡烛和最新价格；下一根已收盘 K 线再触发策略。
-      this.emitUpdate();
-      return;
+      if (!candle.isClosed || candle.timestamp <= this.lastEvaluatedCandleTimestamp) { this.emitUpdate(); return; }
+    } else {
+      this.lastCandleTimestamp = candle.timestamp;
+      this.candles.push(candle);
+      this.latestCandle = candle;
+      if (!candle.isClosed) { this.emitUpdate(); return; }
     }
-    if (candle.timestamp < this.lastCandleTimestamp) return;
-    this.lastCandleTimestamp = candle.timestamp;
-    this.candles.push(candle);
-    if (!candle.isClosed) { this.latestCandle = candle; this.emitUpdate(); return; }
+    this.lastEvaluatedCandleTimestamp = candle.timestamp;
     const gushi = this.processStrategyCandle("gushi-ma", candle);
     const macdKdj = this.processStrategyCandle("macd-kdj-momentum", candle);
     if (gushi) this.strategyEvaluations["gushi-ma"] = gushi;
@@ -275,22 +281,25 @@ export class LiveTrader {
     this.latestEvaluation = exitEvaluation ?? entryEvaluation ?? gushi ?? macdKdj;
     this.emitUpdate();
 
-    if (this.position) {
-      this.position.peakPrice = Math.max(this.position.peakPrice, candle.high);
-      const riskExit = this.evaluatePositionRisk(candle);
-      if (riskExit) { await this.closePosition(riskExit); return; }
-      if (exitEvaluation?.signal.sell) { await this.closePosition(exitEvaluation.signal.sell); return; }
-    }
+    await this.withTradeLock(async () => {
+      if (this.position) {
+        // 先用此前峰值评估止损，再更新峰值，避免同根 K 线先高后低的乐观假设。
+        const riskExit = this.evaluatePositionRisk(candle);
+        if (riskExit) { await this.closePosition(riskExit); return; }
+        if (exitEvaluation?.signal.sell) { await this.closePosition(exitEvaluation.signal.sell); return; }
+        this.position.peakPrice = Math.max(this.position.peakPrice, candle.high);
+      }
 
-    const wantsEntry = this.automationEnabled && !this.position && entryStrategyId !== undefined && entryEvaluation !== null
-      && this.riskManager.canEnter(this.candles.length - 1, this.options.config.cooldownBars);
-    if (!wantsEntry || !entryStrategyId || !entryEvaluation?.signal.buy) return;
-    const review = await this.runAiReview(candle, entryEvaluation, true);
-    if (this.options.aiAdvisor?.enabled && !review?.allowEntry) {
-      logger.info(`AI 未放行 ${entryStrategyId} 本次策略入场`);
-      return;
-    }
-    await this.openPosition(candle.close, entryEvaluation.signal.buy, undefined, this.options.autoLeverage ?? 3, undefined, entryStrategyId);
+      const wantsEntry = this.automationEnabled && !this.position && entryStrategyId !== undefined && entryEvaluation !== null
+        && this.riskManager.canEnter(this.candles.length - 1, this.options.config.cooldownBars);
+      if (!wantsEntry || !entryStrategyId || !entryEvaluation?.signal.buy) return;
+      const review = await this.runAiReview(candle, entryEvaluation, true);
+      if (this.options.aiAdvisor?.enabled && !review?.allowEntry) {
+        logger.info(`AI 未放行 ${entryStrategyId} 本次策略入场`);
+        return;
+      }
+      await this.openPosition(candle.close, entryEvaluation.signal.buy, undefined, this.options.autoLeverage ?? 3, undefined, entryStrategyId);
+    });
   }
 
   /** 将必要的行情、策略和非敏感持仓摘要交给 LangChain，不传递任何 API 凭证。 */
@@ -326,7 +335,8 @@ export class LiveTrader {
   private async openPosition(price: number, reason: string, manualMarginAmount?: number, leverage?: number, contracts?: number, strategyId: "gushi-ma" | "macd-kdj-momentum" = "gushi-ma"): Promise<void> {
     const balances = await this.client.getBalances();
     const quote = balances.find((balance) => balance.asset === this.currentQuoteAsset);
-    const quoteAmount = manualMarginAmount !== undefined ? manualMarginAmount * (leverage ?? 1) : (quote?.free ?? 0) * this.options.positionFraction;
+    // quoteAmount 语义：永续=保证金（名义=保证金×杠杆，由 marketBuy 换算），现货=花费金额。
+    const quoteAmount = manualMarginAmount !== undefined ? manualMarginAmount : (quote?.free ?? 0) * this.options.positionFraction;
     if (manualMarginAmount !== undefined && manualMarginAmount > (quote?.free ?? 0)) throw new Error(`保证金超过可用 ${this.currentQuoteAsset}：${manualMarginAmount}`);
     if (leverage && this.client.setLeverage) await this.client.setLeverage(this.currentSymbol, leverage);
     const fill = await this.executor.buyWithQuote(quoteAmount, leverage, contracts);
@@ -342,8 +352,8 @@ export class LiveTrader {
 
   private evaluatePositionRisk(candle: Candle): string | null {
     if (!this.position) return null;
-    if (this.positionStrategyId === "macd-kdj-momentum" && this.latestMacdKdj) {
-      const snapshot = this.latestMacdKdj;
+    if (this.positionStrategyId === "macd-kdj-momentum" && this.evaluator.latestMacdKdj) {
+      const snapshot = this.evaluator.latestMacdKdj;
       const hardStop = this.position.entryPrice - snapshot.atr * defaultMacdKdjConfig.atrStopMultiplier;
       const activated = this.position.peakPrice >= this.position.entryPrice * (1 + this.options.config.trailingActivationProfit);
       const trailingStop = this.position.peakPrice - snapshot.atr * defaultMacdKdjConfig.atrTrailingMultiplier;
@@ -362,11 +372,20 @@ export class LiveTrader {
     if (fill.executedQuantity > 0) {
       const realizedProfit = (fill.averagePrice - position.entryPrice) * fill.executedQuantity;
       const realizedProfitPercent = position.entryPrice > 0 ? ((fill.averagePrice - position.entryPrice) / position.entryPrice) * 100 : 0;
-      this.position = null;
+      const remaining = position.quantity - fill.executedQuantity;
+      if (remaining > 1e-12) {
+        // 部分成交：保留剩余持仓继续受止损保护，不当作已平仓。
+        logger.warn(`平仓部分成交 ${fill.executedQuantity}/${position.quantity}，剩余 ${remaining} 继续持有`);
+        this.position = { ...position, quantity: remaining };
+      } else {
+        this.position = null;
+      }
       this.riskManager.registerExit(this.candles.length - 1);
       this.lastAction = { strategyId: this.positionStrategyId ?? "gushi-ma", exchangeOrderId: fill.orderId, side: "SELL", quantity: fill.executedQuantity, price: fill.averagePrice, reason, timestamp: fill.transactTime, ...(this.entryOrderId ? { entryOrderId: this.entryOrderId } : {}), realizedProfit, realizedProfitPercent };
-      this.positionStrategyId = null;
-      this.entryOrderId = null;
+      if (!this.position) {
+        this.positionStrategyId = null;
+        this.entryOrderId = null;
+      }
       await this.persistSafely("卖出订单", () => this.options.onOrder?.(this.lastAction as LiveTraderAction));
       logger.info(`SELL ${this.currentSymbol} ${fill.executedQuantity} at ${fill.averagePrice} (${reason})`);
       this.emitUpdate();
@@ -383,6 +402,16 @@ export class LiveTrader {
 
   /** 重启时可选择接管已有 BTC；默认关闭，避免误接管人工持仓。 */
   private async syncExistingPosition(markPrice: number): Promise<void> {
+    if (this.currentSymbol.endsWith("-SWAP")) {
+      const positions = await this.client.getPositions(this.currentSymbol);
+      const long = positions.find((item) => item.symbol === this.currentSymbol && item.side === "long" && item.quantity > 0);
+      if (long) {
+        const entryPrice = long.entryPrice > 0 ? long.entryPrice : markPrice;
+        this.position = { side: "long", entryPrice, quantity: long.quantity, entryTimestamp: Date.now(), entryBarIndex: this.candles.length - 1, peakPrice: Math.max(markPrice, entryPrice) };
+        logger.warn(`Adopted existing SWAP long position ${long.quantity} @ ${entryPrice}`);
+      }
+      return;
+    }
     const rules = await this.client.getSymbolRules(this.currentSymbol);
     const balances = await this.client.getBalances();
     const base = balances.find((balance) => balance.asset === rules.baseAsset);
@@ -395,13 +424,33 @@ export class LiveTrader {
 
   private async refreshPositionFromBalance(): Promise<void> {
     if (!this.position) return;
-    const rules = await this.client.getSymbolRules(this.currentSymbol);
-    const balances = await this.client.getBalances();
-    const base = balances.find((balance) => balance.asset === rules.baseAsset);
-    const quantity = base?.free ?? 0;
-    if (quantity < rules.minQuantity) this.position = null;
-    else this.position.quantity = quantity;
-    this.emitUpdate();
+    try {
+      if (this.currentSymbol.endsWith("-SWAP")) {
+        // 永续持仓以交易所 positions 为准，绝不能用现货余额判断（开仓后现货余额通常为 0）。
+        const positions = await this.client.getPositions(this.currentSymbol);
+        const long = positions.find((item) => item.symbol === this.currentSymbol && item.side === "long" && item.quantity > 0);
+        if (!long) {
+          logger.warn("交易所已无多头持仓，本地持仓同步清除");
+          this.position = null;
+          this.positionStrategyId = null;
+          this.entryOrderId = null;
+        } else {
+          this.position.quantity = long.quantity;
+        }
+        this.emitUpdate();
+        return;
+      }
+      const rules = await this.client.getSymbolRules(this.currentSymbol);
+      const balances = await this.client.getBalances();
+      const base = balances.find((balance) => balance.asset === rules.baseAsset);
+      const quantity = base?.free ?? 0;
+      if (quantity < rules.minQuantity) this.position = null;
+      else this.position.quantity = quantity;
+      this.emitUpdate();
+    } catch (error) {
+      // 同步失败时保留本地持仓，避免误清导致止损失效或重复开仓。
+      logger.warn(`持仓同步失败，保留本地状态：${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /** 返回页面所需的策略状态；不暴露 API 密钥或原始交易客户端。 */
@@ -415,7 +464,8 @@ export class LiveTrader {
       lastCandleTimestamp: this.lastCandleTimestamp,
       marketConnected: this.marketConnected,
       userDataConnected: this.userDataConnected,
-      recentCandles: this.candles.slice(-120).map((candle) => ({ ...candle })),
+      // 回传 300 根供图表算 MA120（只回 120 根时均线几乎画不出来）。
+      recentCandles: this.candles.slice(-300).map((candle) => ({ ...candle })),
       aiValidation: this.aiValidation ? {
         ...this.aiValidation,
         evidence: [...this.aiValidation.evidence],

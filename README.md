@@ -113,6 +113,16 @@ For OKX live trading, use a mainnet OKX key and set
 `OKX_LIVE_CONFIRM=I_UNDERSTAND_LIVE_TRADING` before running `npm run okx-live`.
 Never place either exchange's credentials in frontend code.
 
+## 代理（Clash 等）
+
+Node 后端不读系统代理。直连 OKX 失败时，在 `.env` 里设置（端口以 Clash 仪表盘实际混合端口为准，Clash Verge 默认 7897）：
+
+```env
+HTTPS_PROXY=http://127.0.0.1:7897
+```
+
+OKX REST 与 WebSocket 行情/账户流都会走代理；不设置则直连。
+
 ## LangChain 策略审核
 
 LangChain 只接收必要的已收盘 K 线、确定性策略评估和非敏感持仓摘要，API 密钥始终留在 Node.js 后端。

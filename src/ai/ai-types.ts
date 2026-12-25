@@ -1,5 +1,8 @@
+/**
+ * AI 审核类型：决策模式、审核输入/结果与交易结果复盘结构。供 LangChainAdvisor、LiveTrader 与持久化共用；AI 只审核不下单。
+ */
 import type { Candle, Position } from "../data/types.js";
-import type { StrategyEvaluation } from "../strategy/strategy.js";
+import type { StrategyEvaluation } from "../strategies/strategy.js";
 
 export type AiDecisionMode = "advisory" | "veto";
 export type AiRecommendation = "BUY" | "SELL" | "HOLD";

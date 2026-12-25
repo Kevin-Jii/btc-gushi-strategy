@@ -1,0 +1,75 @@
+/**
+ * Sidebar —— 后台左侧导航栏。
+ * 职责：展示品牌、页面导航（总览/持仓与账户/策略信号/AI 审核/运行日志），
+ * 底部常驻连接状态与运行环境（模拟/实盘），保证任何页面都能一眼看到风险状态。
+ * 协作：由 layout/AdminLayout 渲染；页面切换通过 onNavigate 回调上报给 App 统一管理。
+ */
+import { Component } from "react";
+import type { ReactElement } from "react";
+import { Activity, Bot, LayoutDashboard, Target, Wallet } from "lucide-react";
+import type { DashboardState } from "../../../src/dashboard/dashboard-types.js";
+import type { SocketStatus } from "../services/DashboardSocket.js";
+
+/** 后台页面标识，App 用它决定内容区渲染哪个页面。 */
+export type AdminPage = "overview" | "positions" | "strategy" | "ai" | "activity";
+
+interface SidebarProps {
+  page: AdminPage;
+  state: DashboardState;
+  socketStatus: SocketStatus;
+  onNavigate: (page: AdminPage) => void;
+}
+
+export class Sidebar extends Component<SidebarProps> {
+  /** 导航项定义：页面标识 + 图标 + 文案，新增页面时只改这里。 */
+  private readonly items: Array<{ page: AdminPage; label: string; icon: ReactElement }> = [
+    { page: "overview", label: "总览", icon: <LayoutDashboard size={18} /> },
+    { page: "positions", label: "持仓与账户", icon: <Wallet size={18} /> },
+    { page: "strategy", label: "策略信号", icon: <Target size={18} /> },
+    { page: "ai", label: "AI 审核", icon: <Bot size={18} /> },
+    { page: "activity", label: "运行日志", icon: <Activity size={18} /> },
+  ];
+
+  public render(): ReactElement {
+    const { page, state, socketStatus, onNavigate } = this.props;
+    const socketLabel = socketStatus === "connected" ? "推送已连接" : socketStatus === "connecting" ? "推送连接中" : "推送已断开";
+    return (
+      <aside className="glass sidebar">
+        <div className="logo">
+          <div className="logo-badge">₿</div>
+          <div className="logo-text">
+            <h1>量化交易后台</h1>
+            <small>{state.platform.toUpperCase()} · {state.symbol}</small>
+          </div>
+        </div>
+        {this.items.map((item) => (
+          <button
+            key={item.page}
+            className={`nav-item ${page === item.page ? "active" : ""}`}
+            onClick={() => onNavigate(item.page)}
+          >
+            {item.icon}
+            <span className="label">{item.label}</span>
+          </button>
+        ))}
+        <div className="foot">
+          <span>
+            <span className={`dot ${socketStatus === "connected" ? "on" : "off"}`} />
+            {socketLabel}
+          </span>
+          <span>
+            <span className={`dot ${state.connection.market ? "on" : "off"}`} />
+            行情 {state.connection.market ? "正常" : "断开"}
+          </span>
+          <span>
+            <span className={`dot ${state.connection.userData ? "on" : "off"}`} />
+            账户流 {state.connection.userData ? "正常" : "断开"}
+          </span>
+          <span className={`badge ${state.mode === "live" ? "live" : "demo"}`} style={{ textAlign: "center" }}>
+            {state.mode === "live" ? "实盘环境" : "模拟环境"}
+          </span>
+        </div>
+      </aside>
+    );
+  }
+}

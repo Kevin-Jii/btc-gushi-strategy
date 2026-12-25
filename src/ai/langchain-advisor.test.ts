@@ -1,3 +1,6 @@
+/**
+ * LangChain 审核器单元测试：验证模型输出清洗与配置装配的边界口径。运行：npm test。
+ */
 import assert from "node:assert/strict";
 import { createLangChainAdvisorConfig, LangChainAdvisor, sanitizeModelValidation } from "./langchain-advisor.js";
 

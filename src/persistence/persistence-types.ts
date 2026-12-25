@@ -1,3 +1,6 @@
+/**
+ * 持久化类型：订单、AI 审核、监控快照与绩效的存储结构及仓储接口。供 PostgresRepository 实现、仪表盘消费。
+ */
 import type { AiReviewInput, AiTradeOutcomeReview, AiValidation } from "../ai/ai-types.js";
 
 export interface PersistedOrder {

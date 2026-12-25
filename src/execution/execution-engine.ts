@@ -6,13 +6,13 @@
 import { Decimal } from "decimal.js";
 import type { StrategyConfig } from "../config/strategy.config.js";
 import type { Candle } from "../data/types.js";
-import type { Strategy } from "../strategy/core/strategy.interface.js";
-import type { StrategySignal, PositionData } from "../strategy/core/strategy-types.js";
-import { StrategyRegistry } from "../strategy/core/strategy-registry.js";
-import { StrategyContextBuilder } from "../strategy/core/strategy-context.js";
+import type { Strategy } from "../strategies/core/strategy.interface.js";
+import type { StrategySignal, PositionData } from "../strategies/core/strategy-types.js";
+import { StrategyRegistry } from "../strategies/core/strategy-registry.js";
+import { StrategyContextBuilder } from "../strategies/core/strategy-context.js";
 import { IndicatorEngine } from "../indicators/core/indicator-engine.js";
-import type { AggregatedSignal } from "../signal/signal-types.js";
-import { SignalAggregator } from "../signal/signal-aggregator.js";
+import type { AggregatedSignal } from "../strategies/signal/signal-types.js";
+import { SignalAggregator } from "../strategies/signal/signal-aggregator.js";
 import { OrderManager, type Order, type Position } from "./order-manager.js";
 import { RiskEngine } from "./risk-engine.js";
 

@@ -1,3 +1,7 @@
+/**
+ * 回测绩效统计：收益/回撤/年化/夏普与报告格式化。
+ *  * 主要 class：PerformanceCalculator（静态方法，无状态）。
+ */
 import type { EquityPoint, Trade } from "../data/types.js";
 
 export interface PerformanceReport {
@@ -23,7 +27,11 @@ export interface PerformanceReport {
 }
 
 /** 计算相邻周期之间的权益收益率。 */
-export function calculateEquityReturns(equity: EquityPoint[]): number[] {
+/**
+ * 回测绩效计算器：收益、回撤、年化、夏普与报告格式化。纯函数式静态方法，不持有状态。
+ */
+export class PerformanceCalculator {
+public static calculateEquityReturns(equity: EquityPoint[]): number[] {
   const returns: number[] = [];
   for (let index = 1; index < equity.length; index += 1) {
     const previous = equity[index - 1]?.equity ?? 0;
@@ -34,7 +42,7 @@ export function calculateEquityReturns(equity: EquityPoint[]): number[] {
 }
 
 /** 返回从峰值到谷值的最大回撤，以负小数表示。 */
-export function calculateMaxDrawdown(equity: EquityPoint[]): number {
+public static calculateMaxDrawdown(equity: EquityPoint[]): number {
   let peak = 0;
   let maxDrawdown = 0;
   for (const point of equity) {
@@ -45,7 +53,7 @@ export function calculateMaxDrawdown(equity: EquityPoint[]): number {
 }
 
 /** 根据权益曲线中的时间戳计算年化收益率。 */
-export function calculateAnnualizedReturn(initialCapital: number, equity: EquityPoint[]): number {
+public static calculateAnnualizedReturn(initialCapital: number, equity: EquityPoint[]): number {
   const finalEquity = equity.at(-1)?.equity ?? initialCapital;
   const firstTimestamp = equity.at(0)?.timestamp;
   const lastTimestamp = equity.at(-1)?.timestamp;
@@ -58,8 +66,8 @@ export function calculateAnnualizedReturn(initialCapital: number, equity: Equity
 }
 
 /** 根据每根 K 线的收益率计算无风险利率为零的夏普比率。 */
-export function calculateSharpeRatio(equity: EquityPoint[]): number {
-  const returns = calculateEquityReturns(equity);
+public static calculateSharpeRatio(equity: EquityPoint[]): number {
+  const returns = PerformanceCalculator.calculateEquityReturns(equity);
   if (returns.length < 2) return 0;
   const mean = returns.reduce((sum, value) => sum + value, 0) / returns.length;
   const variance =
@@ -72,7 +80,7 @@ export function calculateSharpeRatio(equity: EquityPoint[]): number {
 }
 
 /** 生成 CLI 和未来仪表盘使用的核心指标。 */
-export function calculatePerformance(
+public static calculatePerformance(
   initialCapital: number,
   trades: Trade[],
   equity: EquityPoint[],
@@ -95,9 +103,9 @@ export function calculatePerformance(
     initialCapital,
     finalEquity,
     totalReturn,
-    annualizedReturn: calculateAnnualizedReturn(initialCapital, equity),
-    maxDrawdown: calculateMaxDrawdown(equity),
-    sharpeRatio: calculateSharpeRatio(equity),
+    annualizedReturn: PerformanceCalculator.calculateAnnualizedReturn(initialCapital, equity),
+    maxDrawdown: PerformanceCalculator.calculateMaxDrawdown(equity),
+    sharpeRatio: PerformanceCalculator.calculateSharpeRatio(equity),
     winRate,
     profitFactor: grossLoss < 0 ? grossProfit / Math.abs(grossLoss) : grossProfit > 0 ? Number.POSITIVE_INFINITY : 0,
     totalTrades: trades.length,
@@ -106,14 +114,14 @@ export function calculatePerformance(
     averageWin,
     averageLoss,
     totalReturnPct: totalReturn * 100,
-    annualizedReturnPct: calculateAnnualizedReturn(initialCapital, equity) * 100,
-    maxDrawdownPct: calculateMaxDrawdown(equity) * 100,
+    annualizedReturnPct: PerformanceCalculator.calculateAnnualizedReturn(initialCapital, equity) * 100,
+    maxDrawdownPct: PerformanceCalculator.calculateMaxDrawdown(equity) * 100,
     winRatePct: winRate * 100,
   };
 }
 
 /** 格式化报告，不依赖任何 UI 框架。 */
-export function formatPerformance(report: PerformanceReport): string {
+public static formatPerformance(report: PerformanceReport): string {
   const percent = (value: number) => `${(value * 100).toFixed(2)}%`;
   const factor = Number.isFinite(report.profitFactor) ? report.profitFactor.toFixed(2) : "Infinity";
   return [
@@ -129,3 +137,11 @@ export function formatPerformance(report: PerformanceReport): string {
     `Total trades: ${report.totalTrades}`,
   ].join("\n");
 }
+}
+
+export const calculateEquityReturns = PerformanceCalculator.calculateEquityReturns;
+export const calculateMaxDrawdown = PerformanceCalculator.calculateMaxDrawdown;
+export const calculateAnnualizedReturn = PerformanceCalculator.calculateAnnualizedReturn;
+export const calculateSharpeRatio = PerformanceCalculator.calculateSharpeRatio;
+export const calculatePerformance = PerformanceCalculator.calculatePerformance;
+export const formatPerformance = PerformanceCalculator.formatPerformance;

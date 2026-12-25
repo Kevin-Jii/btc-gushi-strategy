@@ -9,7 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export default defineConfig({
   plugins: [react(), UnoCSS()],
   server: {
-    host: "0.0.0.0",
+    host: "127.0.0.1",
     port: 5173,
     proxy: {
       "/api": "http://127.0.0.1:8787",

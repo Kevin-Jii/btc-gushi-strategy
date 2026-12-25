@@ -47,12 +47,13 @@ export class OrderExecutor {
   /** 卖出数量向下对齐 stepSize，并在不足最小量时拒绝下单。 */
   public async sellQuantity(quantity: number): Promise<OrderFill> {
     const rules = await this.getRules();
-    const normalized = floorToStep(quantity, rules.quantityStep);
-    if (normalized < rules.minQuantity || normalized <= 0) {
-      throw new Error(`Sell quantity ${quantity} is below exchange minQty ${rules.minQuantity}`);
-    }
-    if (normalized > rules.maxQuantity) {
-      throw new Error(`Sell quantity ${normalized} exceeds exchange maxQty ${rules.maxQuantity}`);
+    // quantity 是标的数量；永续的 quantityStep/minQuantity 是张数，需乘 contractValue 换算到标的单位。
+    const contractValue = Math.max(rules.contractValue ?? 1, 1e-12);
+    const stepInBase = rules.quantityStep * contractValue;
+    const minInBase = rules.minQuantity * contractValue;
+    const normalized = floorToStep(quantity, stepInBase);
+    if (normalized < minInBase || normalized <= 0) {
+      throw new Error(`Sell quantity ${quantity} is below exchange minQty ${minInBase}`);
     }
     return this.client.marketSell(this.symbol, normalized);
   }

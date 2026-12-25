@@ -1,0 +1,6 @@
+{
+  // 前端专用配置：让编辑器对 web/ 下文件使用 Bundler 解析，
+  // 不再套用根目录后端的 nodenext（否则报 TS2835 缺扩展名）。
+  "extends": "../tsconfig.web.json",
+  "include": ["main.tsx", "admin"]
+}

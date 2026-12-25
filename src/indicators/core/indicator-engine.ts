@@ -6,9 +6,16 @@
 import type { Candle } from "../../data/types.js";
 import type { StrategyConfig } from "../../config/strategy.config.js";
 import type { IndicatorInput, IndicatorResult } from "./indicator-types.js";
-import { MACalculator, EMACalculator, BIASCalculator } from "./ma-calculator.js";
-import { RSICalculator, MACDCalculator, BollingerCalculator } from "./rsi-calculator.js";
-import { VolumeMACalculator, SupportCalculator, ResistanceCalculator, ATRCalculator } from "./volume-calculator.js";
+import { MACalculator } from "./ma-calculator.js";
+import { EMACalculator } from "./ema-calculator.js";
+import { BIASCalculator } from "./bias-calculator.js";
+import { RSICalculator } from "./rsi-calculator.js";
+import { MACDCalculator } from "./macd-calculator.js";
+import { BollingerCalculator } from "./bollinger-calculator.js";
+import { VolumeMACalculator } from "./volume-calculator.js";
+import { SupportCalculator } from "./support-calculator.js";
+import { ResistanceCalculator } from "./resistance-calculator.js";
+import { ATRCalculator } from "./atr-calculator.js";
 
 /**
  * 指标引擎配置

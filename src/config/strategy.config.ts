@@ -1,3 +1,7 @@
+/**
+ * 策略全局配置：均线周期、仓位比例、止损与规则阈值的唯一来源。
+ *  * 主要 class：StrategyConfigFactory；回测、实盘、仪表盘共用同一默认值，改参数只改这里。
+ */
 export interface StrategyConfig {
   fastMA: number;
   midMA: number;
@@ -65,8 +69,15 @@ export const defaultStrategyConfig: StrategyConfig = {
 };
 
 /** 创建策略配置，调用方只需要覆盖需要调整的参数。 */
-export function createStrategyConfig(
+/**
+ * 策略配置工厂：集中维护默认参数，调用方只覆盖差异项；回测、实盘、仪表盘共用同一口径。
+ */
+export class StrategyConfigFactory {
+public static createStrategyConfig(
   overrides: Partial<StrategyConfig> = {},
 ): StrategyConfig {
   return { ...defaultStrategyConfig, ...overrides };
 }
+}
+
+export const createStrategyConfig = StrategyConfigFactory.createStrategyConfig;

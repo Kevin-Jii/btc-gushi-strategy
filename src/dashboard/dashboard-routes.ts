@@ -1,0 +1,50 @@
+/**
+ * 仪表盘 API 路由表：路径 -> 方法/处理器/错误状态码的集中定义。
+ * 处理器只做参数解析与响应，业务转发 DashboardRuntime；鉴权与同源检查
+ * 在 DashboardServer 入口统一执行，路由本身不重复判断。
+ */
+import type http from "node:http";
+import type { DashboardRuntime } from "./dashboard-runtime.js";
+import { DashboardHttp } from "./dashboard-http.js";
+
+/** 单条路由的处理器签名。 */
+export type DashboardRouteHandler = (request: http.IncomingMessage, response: http.ServerResponse, requestUrl: URL) => Promise<void>;
+
+/** 单条路由定义：HTTP 方法、处理器与业务错误时的状态码。 */
+export interface DashboardRoute {
+  method: "GET" | "POST";
+  handler: DashboardRouteHandler;
+  errorStatus?: number;
+}
+
+/** 路由表工厂：绑定运行时实例生成完整路由表。 */
+export class DashboardRoutes {
+  /** 生成全部 /api/* 路由；新增接口在此登记，不要散写到服务器入口。 */
+  public static create(runtime: DashboardRuntime): Record<string, DashboardRoute> {
+  return {
+    "/api/state": { method: "GET", handler: async (_request, response) => { DashboardHttp.json(response, 200, runtime.state()); } },
+    "/api/instruments": { method: "GET", errorStatus: 500, handler: async (_request, response) => { DashboardHttp.json(response, 200, await runtime.getInstruments()); } },
+    "/api/orders": { method: "GET", errorStatus: 500, handler: async (_request, response, requestUrl) => {
+      const query = { limit: Number(requestUrl.searchParams.get("limit") ?? "100"), ...(requestUrl.searchParams.get("strategyId") ? { strategyId: requestUrl.searchParams.get("strategyId")! } : {}), ...(requestUrl.searchParams.get("symbol") ? { symbol: requestUrl.searchParams.get("symbol")! } : {}), ...(requestUrl.searchParams.get("side") === "BUY" || requestUrl.searchParams.get("side") === "SELL" ? { side: requestUrl.searchParams.get("side") as "BUY" | "SELL" } : {}) };
+      DashboardHttp.json(response, 200, await runtime.getOrders(query));
+    } },
+    "/api/ai-reviews": { method: "GET", errorStatus: 500, handler: async (_request, response, requestUrl) => {
+      const query = { limit: Number(requestUrl.searchParams.get("limit") ?? "100"), ...(requestUrl.searchParams.get("strategyId") ? { strategyId: requestUrl.searchParams.get("strategyId")! } : {}), ...(requestUrl.searchParams.get("symbol") ? { symbol: requestUrl.searchParams.get("symbol")! } : {}) };
+      DashboardHttp.json(response, 200, await runtime.getAiReviews(query));
+    } },
+    "/api/trade-outcome-reviews": { method: "GET", errorStatus: 500, handler: async (_request, response, requestUrl) => {
+      DashboardHttp.json(response, 200, await runtime.getTradeOutcomeReviews({ limit: Number(requestUrl.searchParams.get("limit") ?? "100"), ...(requestUrl.searchParams.get("strategyId") ? { strategyId: requestUrl.searchParams.get("strategyId")! } : {}) }));
+    } },
+    "/api/performance": { method: "GET", errorStatus: 500, handler: async (_request, response, requestUrl) => { DashboardHttp.json(response, 200, await runtime.getPerformance(requestUrl.searchParams.get("strategyId") ?? undefined)); } },
+    "/api/interval": { method: "POST", errorStatus: 400, handler: async (request, response) => { await runtime.switchInterval(await DashboardHttp.readBody(request)); DashboardHttp.json(response, 200, runtime.state()); } },
+    "/api/ai-chat": { method: "POST", handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.chatWithAi(await DashboardHttp.readBody(request))); } },
+    "/api/ai-review": { method: "POST", handler: async (_request, response) => { await runtime.reviewLatest(); DashboardHttp.json(response, 200, runtime.state()); } },
+    "/api/automation": { method: "POST", handler: async (request, response) => { DashboardHttp.json(response, 200, runtime.configureAutomation(await DashboardHttp.readBody(request))); } },
+    "/api/backtest": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.backtest(await DashboardHttp.readBody(request))); } },
+    "/api/trade-review": { method: "POST", handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.reviewManualTrade(await DashboardHttp.readBody(request))); } },
+    "/api/trade": { method: "POST", handler: async (request, response) => { await runtime.manualTrade(await DashboardHttp.readBody(request)); DashboardHttp.json(response, 200, runtime.state()); } },
+    "/api/symbol": { method: "POST", handler: async (request, response) => { await runtime.switchSymbol(await DashboardHttp.readBody(request)); DashboardHttp.json(response, 200, runtime.state()); } },
+    "/api/health": { method: "GET", handler: async (_request, response) => { DashboardHttp.json(response, 200, { ok: true, updatedAt: Date.now() }); } },
+  };
+  }
+}

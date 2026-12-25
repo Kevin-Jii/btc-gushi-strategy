@@ -92,7 +92,7 @@ export interface TradingClient {
   /** 设置永续合约杠杆；现货客户端可以不实现。 */
   setLeverage?(symbol: string, leverage: number): Promise<void>;
 
-  /** 市价买入；永续合约时 quoteOrderQty 表示保证金金额。 */
+  /** 市价买入；永续合约时 quoteOrderQty 表示保证金金额（名义=保证金×杠杆），现货时表示花费金额。 */
   marketBuy(symbol: string, quoteOrderQty: number, leverage?: number, contracts?: number): Promise<OrderFill>;
 
   /** 市价卖出（使用基础货币数量） */
@@ -108,8 +108,8 @@ export interface TradingClient {
   loadCandles(symbol: string, interval: string, limit?: number): Promise<import("../data/types.js").Candle[]>;
 
   /** 订阅 K 线数据流 */
-  subscribeKlines(symbol: string, interval: string, callback: (candle: import("../data/types.js").Candle) => void | Promise<void>): Promise<() => Promise<void>>;
+  subscribeKlines(symbol: string, interval: string, callback: (candle: import("../data/types.js").Candle) => void | Promise<void>, onConnectionChange?: (connected: boolean) => void): Promise<() => Promise<void>>;
 
   /** 订阅用户数据流 */
-  subscribeUserData(callback: (event: UserDataEvent) => void | Promise<void>): Promise<() => Promise<void>>;
+  subscribeUserData(callback: (event: UserDataEvent) => void | Promise<void>, onConnectionChange?: (connected: boolean) => void): Promise<() => Promise<void>>;
 }

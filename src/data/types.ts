@@ -1,3 +1,6 @@
+/**
+ * 核心数据类型：K线、指标、信号、持仓、交易与净值曲线。策略/回测/实盘共用的基础契约。
+ */
 export interface Candle {
   timestamp: number;
 

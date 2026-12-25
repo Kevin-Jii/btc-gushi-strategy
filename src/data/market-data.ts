@@ -1,3 +1,7 @@
+/**
+ * 行情数据服务：CSV K线加载校验与指标批量计算。
+ *  * 主要 class：MarketDataService。指标只用当前及历史数据，杜绝未来函数。
+ */
 import fs from "node:fs";
 import { parse } from "csv-parse/sync";
 import type { StrategyConfig } from "../config/strategy.config.js";
@@ -9,11 +13,15 @@ import {
 import type { Candle, IndicatorData } from "./types.js";
 
 /** 读取约定格式的 BTC/USDT CSV，并校验每个数值字段。 */
-export function loadCandlesFromCsv(filePath: string): Candle[] {
-  return loadCandlesFromCsvContent(fs.readFileSync(filePath, "utf8"));
+/**
+ * 行情数据服务：CSV K线加载校验与指标批量计算。指标只用当前及历史K线，杜绝未来函数；供回测与策略引擎共用。
+ */
+export class MarketDataService {
+public static loadCandlesFromCsv(filePath: string): Candle[] {
+  return MarketDataService.loadCandlesFromCsvContent(fs.readFileSync(filePath, "utf8"));
 }
 
-export function loadCandlesFromCsvContent(content: string): Candle[] {
+public static loadCandlesFromCsvContent(content: string): Candle[] {
   const rows = parse(content, {
     bom: true,
     columns: true,
@@ -50,7 +58,7 @@ export function loadCandlesFromCsvContent(content: string): Candle[] {
 }
 
 /** 一次性计算全部指标，并保持不使用未来数据的规则。 */
-export function calculateIndicators(candles: Candle[], config: StrategyConfig): IndicatorData[] {
+public static calculateIndicators(candles: Candle[], config: StrategyConfig): IndicatorData[] {
   const closes = candles.map((candle) => candle.close);
   const volumes = candles.map((candle) => candle.volume);
   const lows = candles.map((candle) => candle.low);
@@ -74,3 +82,8 @@ export function calculateIndicators(candles: Candle[], config: StrategyConfig): 
     };
   });
 }
+}
+
+export const loadCandlesFromCsv = MarketDataService.loadCandlesFromCsv;
+export const loadCandlesFromCsvContent = MarketDataService.loadCandlesFromCsvContent;
+export const calculateIndicators = MarketDataService.calculateIndicators;

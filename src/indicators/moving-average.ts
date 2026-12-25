@@ -1,4 +1,8 @@
-export function calculateMA(values: number[], period: number): number[] {
+/**
+ * 均线与乖离率指标：葛氏八法则的 MA20/60/120 与 BIAS60 基础计算。
+ */
+export class MovingAverageIndicator {
+public static calculateMA(values: number[], period: number): number[] {
   if (!Number.isInteger(period) || period <= 0) {
     throw new Error("MA period must be a positive integer");
   }
@@ -25,6 +29,10 @@ export function calculateMA(values: number[], period: number): number[] {
 }
 
 /** 返回价格相对于移动平均线的百分比距离。 */
-export function calculateBias(price: number, ma: number): number {
+public static calculateBias(price: number, ma: number): number {
   return ma > 0 ? price / ma - 1 : 0;
 }
+}
+
+export const calculateMA = MovingAverageIndicator.calculateMA;
+export const calculateBias = MovingAverageIndicator.calculateBias;
