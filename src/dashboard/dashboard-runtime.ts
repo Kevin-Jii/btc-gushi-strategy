@@ -29,6 +29,25 @@ export class DashboardRuntime {
   private lastAccountUpdate = 0;
   private accountError: string | null = null;
   private startupError: string | null = null;
+  /** 交易服务启动状态机：失败后进入 retrying，后台定时重试，用户换节点后无需重启后端。 */
+  private startupStatus: DashboardState["connection"]["startupStatus"] = "starting";
+  /** 已连续失败次数；退避间隔据此计算，成功后清零。 */
+  private startupAttempt = 0;
+  private nextRetryAt: number | null = null;
+  private startupRetryDelayMs: number | null = null;
+  private startupTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 正在排队/执行的首次启动 Promise；重复 start() 复用同一 Promise，防重复初始化。 */
+  private startupPromise: Promise<void> | null = null;
+  /**
+   * 生命周期串行链：初始化重试、手动切周期/币种、手动交易审核与下单排队执行。
+   * 这样重试成功与手动切换不会同时拆建行情/账户订阅。
+   */
+  private lifecycleChain: Promise<void> = Promise.resolve();
+  /** 重试代次：恢复/停止时递增，已入队但过期的重试回调会自行作废。 */
+  private startupGeneration = 0;
+  private stopped = false;
+  private repositoryInitialized = false;
+  private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private latestPrice = 0;
   private activityId = 0;
   private previousBalance = new Map<string, number>();
@@ -37,6 +56,8 @@ export class DashboardRuntime {
   private activity: DashboardActivity[] = [];
   private orders: DashboardOrder[] = [];
   private instruments: import("../exchange/trading-types.js").SpotInstrument[] = [];
+  /** 交易对列表缓存时间戳：OKX instruments 变化慢，10 分钟内复用，防选择器频繁请求。 */
+  private instrumentsFetchedAt = 0;
   private refreshing = false;
   private readonly clients = new Set<WebSocket>();
   private readonly trader: LiveTrader;
@@ -69,8 +90,76 @@ export class DashboardRuntime {
     });
   }
 
-  public async start(): Promise<void> {
-    this.startupError = null;
+  /**
+   * 启动交易服务。首次失败不抛给 HTTP 层，而是进入后台自动重试：
+   * 30 秒后第一次重试、60 秒后第二次、之后每 2 分钟一次，直到成功或进程停止。
+   * 静态页面与状态接口在此期间保持可用，前端能看到“连接错误/重试中”。
+   */
+  public start(): Promise<void> {
+    if (this.startupStatus === "ready" && this.trader.isStarted) return Promise.resolve();
+    if (this.startupPromise) return this.startupPromise;
+    this.stopped = false;
+    const generation = ++this.startupGeneration;
+    this.startupPromise = this.enqueueLifecycle(() => this.attemptStartup(generation))
+      .finally(() => { this.startupPromise = null; });
+    return this.startupPromise;
+  }
+
+  /**
+   * 立即重试连接（前端全屏覆盖层「立即重试」按钮）：取消等待中的自动重试定时器，
+   * 马上再执行一次初始化。防并发：已就绪直接返回；已有启动/重试在排队或执行时
+   * 复用同一 Promise，不重复初始化；与手动切换共用生命周期串行链，不并发拆建订阅。
+   * 失败仍走 scheduleStartupRetry 安排下一次自动重试，口径与后台重试一致。
+   */
+  public retryStartupNow(): Promise<void> {
+    if (this.startupStatus === "ready" && this.trader.isStarted) return Promise.resolve();
+    if (this.startupPromise) return this.startupPromise;
+    this.stopped = false;
+    if (this.startupTimer) clearTimeout(this.startupTimer);
+    this.startupTimer = null;
+    const generation = ++this.startupGeneration;
+    this.startupPromise = this.enqueueLifecycle(() => this.attemptStartup(generation))
+      .finally(() => { this.startupPromise = null; });
+    return this.startupPromise;
+  }
+
+  /** 生命周期操作统一入队；单次失败不堵死后续手动操作。 */
+  private enqueueLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.lifecycleChain.catch(() => undefined).then(operation);
+    this.lifecycleChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  /** 执行一次完整初始化；失败只记录状态并安排下一次重试，不向上抛错。 */
+  private async attemptStartup(generation: number): Promise<void> {
+    if (this.stopped || generation !== this.startupGeneration) return;
+    if (this.trader.isStarted) {
+      this.markStartupReady("交易服务已恢复");
+      return;
+    }
+    this.startupStatus = "starting";
+    this.nextRetryAt = null;
+    this.startupRetryDelayMs = null;
+    this.broadcast();
+    try {
+      await this.initializeRepositoryOnce();
+      const rawLimit = Number(process.env.BINANCE_HISTORY_LIMIT ?? process.env.OKX_HISTORY_LIMIT ?? 300);
+      const historyLimit = Number.isInteger(rawLimit) && rawLimit >= 130 && rawLimit <= 1000 ? rawLimit : 300;
+      await this.trader.start(historyLimit);
+      this.latestPrice = this.trader.getStatus().latestCandle?.close ?? 0;
+      try { await this.getInstruments(); } catch (error) { logger.warn(`加载 OKX 交易对失败：${error instanceof Error ? error.message : String(error)}`); }
+      await this.refreshAccount();
+      if (this.stopped || generation !== this.startupGeneration) return;
+      this.markStartupReady(this.startupAttempt > 0 ? "交易服务已自动恢复" : "交易服务已启动");
+    } catch (error) {
+      if (this.stopped || generation !== this.startupGeneration) return;
+      this.scheduleStartupRetry(error, generation);
+    }
+  }
+
+  /** PostgreSQL 只初始化/加载一次；网络重试不能重复灌入历史订单和活动记录。 */
+  private async initializeRepositoryOnce(): Promise<void> {
+    if (this.repositoryInitialized) return;
     if (this.repository) {
       await this.repository.initialize();
       const [orders] = await Promise.all([this.repository.loadRecentOrders(100), this.refreshPerformance()]);
@@ -80,20 +169,87 @@ export class DashboardRuntime {
     } else {
       logger.warn("PostgreSQL 持久化已通过 POSTGRES_ENABLED=false 关闭");
     }
-    const rawLimit = Number(process.env.BINANCE_HISTORY_LIMIT ?? process.env.OKX_HISTORY_LIMIT ?? 300);
-    const historyLimit = Number.isInteger(rawLimit) && rawLimit >= 130 && rawLimit <= 1000 ? rawLimit : 300;
-    await this.trader.start(historyLimit);
-    this.latestPrice = this.trader.getStatus().latestCandle?.close ?? 0;
-    try { this.instruments = await this.runtime.client.getSpotInstruments(this.runtime.quoteAsset); } catch (error) { logger.warn(`加载 OKX 交易对失败：${error instanceof Error ? error.message : String(error)}`); }
-    await this.refreshAccount();
-    this.startupError = null;
-    this.addActivity({ type: "system", title: "交易服务已启动", detail: `${this.runtime.platform.toUpperCase()} ${this.runtime.mode} · ${this.trader.symbol} · ${this.runtime.interval}` });
-    setInterval(() => { void this.refreshAccount(); void this.refreshLatestPrice(); void this.persistMonitorSnapshot(); }, 3000);
+    this.repositoryInitialized = true;
   }
 
-  public reportStartupError(error: unknown): void {
+  /** 安排下一次后台重试；同一时刻只保留一个定时器，退避上限 2 分钟。 */
+  private scheduleStartupRetry(error: unknown, generation = this.startupGeneration): void {
+    if (this.stopped || this.trader.isStarted) return;
+    this.startupAttempt += 1;
     this.startupError = DashboardHttp.errorMessage(error);
-    this.addActivity({ type: "system", title: "交易服务初始化失败", detail: this.startupError });
+    this.startupStatus = "retrying";
+    this.startupRetryDelayMs = Math.min(30_000 * 2 ** (this.startupAttempt - 1), 120_000);
+    this.nextRetryAt = Date.now() + this.startupRetryDelayMs;
+    if (this.startupTimer) clearTimeout(this.startupTimer);
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = null;
+      // 入队而非直接执行：若用户正在手动切换，重试排在其后，不并发拆建订阅。
+      // 登记 startupPromise：手动「立即重试」据此复用本次重试，不再重复发起。
+      if (!this.startupPromise) {
+        this.startupPromise = this.enqueueLifecycle(() => this.attemptStartup(generation))
+          .finally(() => { this.startupPromise = null; });
+      }
+    }, this.startupRetryDelayMs);
+    this.startupTimer.unref?.();
+    const retryAt = new Date(this.nextRetryAt).toLocaleTimeString("zh-CN", { hour12: false });
+    logger.error(`交易服务初始化失败（第 ${this.startupAttempt} 次），${Math.round(this.startupRetryDelayMs / 1000)} 秒后自动重试（${retryAt}）：${this.startupError}`);
+    if (this.startupAttempt === 1) {
+      this.addActivity({ type: "system", title: "交易服务初始化失败，后台重试中", detail: `${this.startupError}；下次重试 ${retryAt}` });
+    } else {
+      this.broadcast();
+    }
+  }
+
+  /** 初始化或手动切换成功后统一收口：停重试、清错误、只启动一次周期刷新。 */
+  private markStartupReady(title: string): void {
+    const attempts = this.startupAttempt;
+    this.startupGeneration += 1;
+    if (this.startupTimer) clearTimeout(this.startupTimer);
+    this.startupTimer = null;
+    this.startupStatus = "ready";
+    this.startupError = null;
+    this.startupAttempt = 0;
+    this.nextRetryAt = null;
+    this.startupRetryDelayMs = null;
+    if (!this.refreshTimer) {
+      this.refreshTimer = setInterval(() => { void this.refreshAccount(); void this.refreshLatestPrice(); void this.persistMonitorSnapshot(); }, 3000);
+      this.refreshTimer.unref?.();
+    }
+    this.addActivity({
+      type: "system",
+      title,
+      detail: `${this.runtime.platform.toUpperCase()} 实盘 · ${this.trader.symbol} · ${this.runtime.client.interval ?? this.runtime.interval}${attempts > 0 ? ` · 失败 ${attempts} 次后恢复` : ""}`,
+    });
+  }
+
+  /** 手动切换若把已断开的服务带起来，立即取消后台重试并广播恢复状态。 */
+  private markReadyIfTraderStarted(): void {
+    if (this.trader.isStarted && this.startupStatus !== "ready") this.markStartupReady("交易服务已自动恢复");
+  }
+
+  /** 手动切换失败且交易服务已不在运行状态时，接回后台重试，避免再次变成死服务。 */
+  private scheduleRetryIfTraderStopped(error: unknown): void {
+    if (!this.trader.isStarted && !this.startupTimer && !this.startupPromise && this.startupStatus !== "ready") {
+      this.scheduleStartupRetry(error);
+    }
+  }
+
+  /** 未恢复前拒绝审核/下单/启用自动交易，避免拿旧状态做交易决策；停用自动交易不受限。 */
+  private assertTradingReady(): void {
+    if (this.startupStatus === "ready" && this.trader.isStarted) return;
+    const retryText = this.nextRetryAt
+      ? `，下次重试 ${new Date(this.nextRetryAt).toLocaleTimeString("zh-CN", { hour12: false })}`
+      : "";
+    throw new Error(`交易服务连接错误，正在后台重试（已失败 ${this.startupAttempt} 次${retryText}），恢复后再操作`);
+  }
+
+  /**
+   * 兼容旧调用方：外部报告启动错误时同样进入后台重试。
+   * start() 内部已处理失败时不会重复计数或重复安排定时器。
+   */
+  public reportStartupError(error: unknown): void {
+    if (this.startupStatus === "ready" || this.startupStatus === "retrying" || this.startupPromise) return;
+    this.scheduleStartupRetry(error);
   }
 
   public state(): DashboardState {
@@ -107,7 +263,7 @@ export class DashboardRuntime {
     const estimatedEquity = (quote?.free ?? 0) + (quote?.locked ?? 0) + ((base?.free ?? 0) + (base?.locked ?? 0)) * latestPrice;
     return {
       updatedAt: Date.now(),
-      mode: this.runtime.mode === "testnet" || this.runtime.mode === "demo" ? this.runtime.mode : "live",
+      mode: "live",
       platform: this.runtime.platform,
       symbol: this.trader.symbol,
       interval: this.runtime.client.interval ?? this.runtime.interval,
@@ -117,6 +273,10 @@ export class DashboardRuntime {
         userData: status.userDataConnected,
         lastAccountUpdate: this.lastAccountUpdate,
         error: this.startupError ?? this.accountError,
+        startupStatus: this.startupStatus,
+        startupAttempt: this.startupAttempt,
+        nextRetryAt: this.nextRetryAt,
+        retryDelayMs: this.startupRetryDelayMs,
       },
       market: {
         latestPrice,
@@ -178,8 +338,21 @@ export class DashboardRuntime {
     return this.repository ? this.repository.loadStrategyPerformance(strategyId) : [];
   }
 
+  /**
+   * 查询 OKX 可用交易对（当前 instrumentType、state=live、计价币为配置 quoteAsset，
+   * 默认 USDT 永续即全部币种的 BTC/ETH/...-USDT-SWAP）。10 分钟缓存；
+   * 刷新失败时有旧缓存则返回旧缓存，没有才抛错让前端提示具体原因。
+   */
   public async getInstruments(): Promise<import("../exchange/trading-types.js").SpotInstrument[]> {
-    this.instruments = await this.runtime.client.getSpotInstruments(this.runtime.quoteAsset);
+    const cacheMs = 10 * 60 * 1000;
+    if (this.instruments.length > 0 && Date.now() - this.instrumentsFetchedAt < cacheMs) return this.instruments;
+    try {
+      this.instruments = await this.runtime.client.getSpotInstruments(this.runtime.quoteAsset);
+      this.instrumentsFetchedAt = Date.now();
+    } catch (error) {
+      if (this.instruments.length === 0) throw error;
+      logger.warn(`刷新 OKX 交易对失败，继续使用缓存：${error instanceof Error ? error.message : String(error)}`);
+    }
     return this.instruments;
   }
 
@@ -192,13 +365,25 @@ export class DashboardRuntime {
     }
     const interval = typeof parsed.interval === "string" ? parsed.interval : "";
     if (!interval) throw new Error("缺少 interval 参数");
-    // 合法性由 LiveTrader/ChartInterval 统一校验并给出明确错误。
-    await this.trader.switchInterval(interval);
+    // 与后台重试共用生命周期队列；合法性由 LiveTrader/ChartInterval 统一校验。
+    await this.enqueueLifecycle(async () => {
+      try {
+        await this.trader.switchInterval(interval);
+        this.markReadyIfTraderStarted();
+      } catch (error) {
+        this.scheduleRetryIfTraderStopped(error);
+        throw error;
+      }
+    });
     this.addActivity({ type: "system", title: "时间周期已切换", detail: interval });
   }
 
   public async reviewLatest(): Promise<void> {
-    await this.trader.reviewLatest();
+    this.assertTradingReady();
+    await this.enqueueLifecycle(async () => {
+      this.assertTradingReady();
+      await this.trader.reviewLatest();
+    });
   }
 
   public configureAutomation(body: string): DashboardState {
@@ -212,6 +397,7 @@ export class DashboardRuntime {
       return this.state();
     }
     if (strategyIds.includes("macd-kdj-momentum") && this.runtime.config.instrumentType !== "SWAP") throw new Error("MACD + KDJ 策略必须使用 OKX 永续合约（OKX_INSTRUMENT_TYPE=SWAP）");
+    this.assertTradingReady();
     const supported = new Set(["gushi-ma", "macd-kdj-momentum"]);
     const unsupported = strategyIds.filter((id) => !supported.has(id));
     if (unsupported.length > 0) throw new Error(`未知或不可执行策略：${unsupported.join(", ")}`);
@@ -244,31 +430,49 @@ export class DashboardRuntime {
   }
 
   public async reviewManualTrade(body: string): Promise<DashboardState> {
-    const parsed = JSON.parse(body) as { strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown };
-    const input = this.parseManualInput(parsed);
-    if (input.interval !== (this.runtime.client.interval ?? this.runtime.interval)) await this.trader.switchInterval(input.interval);
-    const result = await this.trader.reviewManualBuy(input);
-    if (!result || result.source === "error") throw new Error("AI 仓位审核失败，已阻止下单");
-    this.pendingManualReview = { fingerprint: this.manualFingerprint(input), reviewedAt: Date.now() };
-    return this.state();
+    this.assertTradingReady();
+    return this.enqueueLifecycle(async () => {
+      this.assertTradingReady();
+      const parsed = JSON.parse(body) as { strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown };
+      const input = this.parseManualInput(parsed);
+      try {
+        if (input.interval !== (this.runtime.client.interval ?? this.runtime.interval)) await this.trader.switchInterval(input.interval);
+      } catch (error) {
+        this.scheduleRetryIfTraderStopped(error);
+        throw error;
+      }
+      const result = await this.trader.reviewManualBuy(input);
+      if (!result || result.source === "error") throw new Error("AI 仓位审核失败，已阻止下单");
+      this.pendingManualReview = { fingerprint: this.manualFingerprint(input), reviewedAt: Date.now() };
+      return this.state();
+    });
   }
 
   public async manualTrade(body: string): Promise<void> {
-    const parsed = JSON.parse(body) as { side?: unknown; strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown; tradePassword?: unknown };
-    const side = parsed.side === "BUY" || parsed.side === "SELL" ? parsed.side : null;
-    if (!side) throw new Error("交易方向无效");
-    this.verifyTradePassword(parsed.tradePassword);
-    if (side === "BUY") {
-      if (parsed.strategyId !== "gushi-ma") throw new Error("买入前必须选择有效策略");
-      const interval = typeof parsed.interval === "string" ? parsed.interval : "";
-      if (!["1h", "1d", "1w", "1M"].includes(interval)) throw new Error("葛氏策略手动交易只支持 1h / 1d / 1w / 1M 周期");
-      if (interval !== (this.runtime.client.interval ?? this.runtime.interval)) await this.trader.switchInterval(interval);
-      const input = this.parseManualInput(parsed);
-      const fingerprint = this.manualFingerprint(input);
-      if (!this.pendingManualReview || this.pendingManualReview.fingerprint !== fingerprint || Date.now() - this.pendingManualReview.reviewedAt > 5 * 60 * 1000) throw new Error("请先完成本次参数的 AI 仓位审核，审核有效期为 5 分钟");
-      await this.trader.manualBuy(input);
-      this.pendingManualReview = null;
-    } else await this.trader.manualSell();
+    this.assertTradingReady();
+    await this.enqueueLifecycle(async () => {
+      this.assertTradingReady();
+      const parsed = JSON.parse(body) as { side?: unknown; strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown; tradePassword?: unknown };
+      const side = parsed.side === "BUY" || parsed.side === "SELL" ? parsed.side : null;
+      if (!side) throw new Error("交易方向无效");
+      this.verifyTradePassword(parsed.tradePassword);
+      if (side === "BUY") {
+        if (parsed.strategyId !== "gushi-ma") throw new Error("买入前必须选择有效策略");
+        const interval = typeof parsed.interval === "string" ? parsed.interval : "";
+        if (!["1h", "1d", "1w", "1M"].includes(interval)) throw new Error("葛氏策略手动交易只支持 1h / 1d / 1w / 1M 周期");
+        try {
+          if (interval !== (this.runtime.client.interval ?? this.runtime.interval)) await this.trader.switchInterval(interval);
+        } catch (error) {
+          this.scheduleRetryIfTraderStopped(error);
+          throw error;
+        }
+        const input = this.parseManualInput(parsed);
+        const fingerprint = this.manualFingerprint(input);
+        if (!this.pendingManualReview || this.pendingManualReview.fingerprint !== fingerprint || Date.now() - this.pendingManualReview.reviewedAt > 5 * 60 * 1000) throw new Error("请先完成本次参数的 AI 仓位审核，审核有效期为 5 分钟");
+        await this.trader.manualBuy(input);
+        this.pendingManualReview = null;
+      } else await this.trader.manualSell();
+    });
   }
 
   private verifyTradePassword(candidate: unknown): void {
@@ -294,10 +498,24 @@ export class DashboardRuntime {
   private manualFingerprint(input: { interval: string; leverage: number; marginAmount: number; contracts?: number }): string { return JSON.stringify(input); }
 
   public async switchSymbol(body: string): Promise<void> {
-    const parsed = JSON.parse(body) as { symbol?: unknown };
-    const symbol = typeof parsed.symbol === "string" ? parsed.symbol.toUpperCase() : "";
-    if (!this.instruments.some((instrument) => instrument.symbol === symbol)) throw new Error(`交易对不可交易或不在 OKX 现货列表中：${symbol}`);
-    await this.trader.switchSymbol(symbol);
+    let parsed: { symbol?: unknown };
+    try { parsed = JSON.parse(body) as { symbol?: unknown }; } catch { throw new Error("币种切换请求格式无效"); }
+    const symbol = typeof parsed.symbol === "string" ? parsed.symbol.trim().toUpperCase() : "";
+    if (!symbol) throw new Error("缺少 symbol 参数");
+    // 以 OKX instruments 实时列表为准校验（缓存过期/为空时先刷新），任意上线币种都可切，不写死 BTC。
+    const instruments = await this.getInstruments();
+    if (!instruments.some((instrument) => instrument.symbol === symbol)) {
+      throw new Error(`币种不在 OKX 可交易列表中：${symbol}（当前为 ${this.runtime.config.instrumentType} / ${this.runtime.quoteAsset} 计价）`);
+    }
+    await this.enqueueLifecycle(async () => {
+      try {
+        await this.trader.switchSymbol(symbol);
+        this.markReadyIfTraderStarted();
+      } catch (error) {
+        this.scheduleRetryIfTraderStopped(error);
+        throw error;
+      }
+    });
     this.addActivity({ type: "system", title: "交易对已切换", detail: `${this.runtime.platform.toUpperCase()} · ${symbol}` });
   }
 
@@ -309,6 +527,17 @@ export class DashboardRuntime {
   }
 
   public async stop(): Promise<void> {
+    // 先作废重试代次并清定时器，再等正在进行的初始化/切换收尾，防停机后又被重试拉起。
+    this.stopped = true;
+    this.startupGeneration += 1;
+    this.startupStatus = "stopped";
+    this.nextRetryAt = null;
+    this.startupRetryDelayMs = null;
+    if (this.startupTimer) clearTimeout(this.startupTimer);
+    this.startupTimer = null;
+    if (this.refreshTimer) clearInterval(this.refreshTimer);
+    this.refreshTimer = null;
+    await this.lifecycleChain;
     await this.trader.stop();
     await this.repository?.close();
     for (const socket of this.clients) socket.close();

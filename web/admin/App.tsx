@@ -21,11 +21,12 @@ import { PositionsPage } from "./pages/PositionsPage.js";
 import { StrategyPage } from "./pages/StrategyPage.js";
 import { AiPage } from "./pages/AiPage.js";
 import { ActivityPage } from "./pages/ActivityPage.js";
+import { ConnectionOverlay } from "./components/ConnectionOverlay.js";
 
 /** 后端未连通时的空状态：字段与 DashboardState 一一对应，页面据此显示“--/暂无”。 */
 const EMPTY_STATE: DashboardState = {
-  updatedAt: 0, mode: "demo", platform: "okx", symbol: "BTC-USDT", interval: "1d", instruments: [],
-  connection: { market: false, userData: false, lastAccountUpdate: 0, error: null },
+  updatedAt: 0, mode: "live", platform: "okx", symbol: "BTC-USDT-SWAP", interval: "1d", instruments: [],
+  connection: { market: false, userData: false, lastAccountUpdate: 0, error: null, startupStatus: "starting", startupAttempt: 0, nextRetryAt: null, retryDelayMs: null },
   market: { latestPrice: 0, latestCandle: null, recentCandles: [], candleCount: 0, lastCandleTimestamp: 0 },
   strategy: { buy: null, sell: null, trendFilter: null, entrySignal: null, support: null, resistance: null },
   account: { balances: [], quoteAsset: "USDT", quoteFree: 0, quoteLocked: 0, baseAsset: "BTC", baseFree: 0, baseLocked: 0, estimatedEquity: 0 },
@@ -40,6 +41,10 @@ interface AppState {
   page: AdminPage;
   theme: "light" | "dark";
   socketStatus: SocketStatus;
+  /** 是否已拿到过后端状态（快照或推送）：区分「首次加载」与「连接错误」覆盖层。 */
+  hasSnapshot: boolean;
+  /** 首屏快照拉取已失败：后端未响应时覆盖层从 loading 转错误态。 */
+  snapshotFailed: boolean;
   /** 交易对切换进行中：锁定下拉，防止连点导致后端状态错乱。 */
   switching: boolean;
 }
@@ -54,16 +59,21 @@ export class App extends Component<Record<string, never>, AppState> {
     // 主题偏好只存本地浏览器，不涉及任何交易数据。
     theme: window.localStorage.getItem("admin-theme") === "dark" ? "dark" : "light",
     socketStatus: "connecting",
+    hasSnapshot: false,
+    snapshotFailed: false,
     switching: false,
   };
 
   public componentDidMount(): void {
     // 先拉快照再开推送：推送可能要等下一次状态变化才发，快照保证首屏有数据。
     void this.api.getState()
-      .then((snapshot) => { if (snapshot) this.setState({ dashboard: snapshot }); })
-      .catch(() => undefined);
+      .then((snapshot) => {
+        if (snapshot) this.setState({ dashboard: snapshot, hasSnapshot: true });
+        else this.setState({ snapshotFailed: true });
+      })
+      .catch(() => this.setState({ snapshotFailed: true }));
     this.socket = new DashboardSocket(
-      (dashboard) => this.setState({ dashboard }),
+      (dashboard) => this.setState({ dashboard, hasSnapshot: true, snapshotFailed: false }),
       (socketStatus) => this.setState({ socketStatus }),
     );
     this.socket.connect();
@@ -110,6 +120,82 @@ export class App extends Component<Record<string, never>, AppState> {
     });
   };
 
+  /**
+   * 全屏覆盖层「立即重试」：还没拿到过后端状态时先重拉快照（后端可能刚起来），
+   * 已有状态则调后端重试接口马上再连 OKX；失败抛错由覆盖层单独提示。
+   */
+  private handleRetryConnection = async (): Promise<void> => {
+    if (!this.state.hasSnapshot) {
+      const snapshot = await this.api.getState();
+      if (!snapshot) throw new Error("后端状态接口未响应，请确认后端已启动（npm run dev）");
+      this.setState({ dashboard: snapshot, hasSnapshot: true, snapshotFailed: false });
+      return;
+    }
+    const dashboard = await this.api.retryConnection();
+    this.setState({ dashboard, hasSnapshot: true });
+  };
+
+  /**
+   * 全屏连接覆盖层口径：
+   * - 未拿到后端状态：loading「正在加载」；快照失败或推送已断开转错误态。
+   * - startupStatus=starting 且未失败过：loading「正在连接 OKX」。
+   * - retrying / starting 且已失败过 / stopped：错误态，显示原因、次数、倒计时。
+   * - ready：不显示；之后推送短暂断开也不全屏遮挡（已有可用状态，顶栏有状态点）。
+   */
+  /** 覆盖层状态只算一次：同一份结果既决定覆盖层显隐，也决定底下内容是否隐藏。 */
+  private connectionOverlayState(): {
+    visible: boolean; mode: "loading" | "error"; title: string; error: string | null;
+  } {
+    const { dashboard, hasSnapshot, snapshotFailed, socketStatus } = this.state;
+    const connection = dashboard.connection;
+    let visible = false;
+    let mode: "loading" | "error" = "loading";
+    let title = "正在加载";
+    let error: string | null = null;
+    if (!hasSnapshot) {
+      visible = true;
+      if (snapshotFailed || socketStatus === "offline") {
+        mode = "error";
+        title = "无法连接后端服务";
+        error = "后端状态接口未响应，请确认后端已启动（npm run dev 会先启动后端再启动前端）";
+      }
+    } else if (connection.startupStatus === "retrying" || connection.startupStatus === "stopped") {
+      visible = true;
+      mode = "error";
+      title = connection.startupStatus === "stopped" ? "交易服务已停止" : "无法连接 OKX";
+      error = connection.error ?? "交易服务连接失败，正在后台自动重试";
+    } else if (connection.startupStatus === "starting") {
+      visible = true;
+      if (connection.startupAttempt > 0) {
+        mode = "error";
+        title = "无法连接 OKX";
+        error = connection.error ?? "交易服务连接失败，正在重试";
+      } else {
+        title = "正在连接 OKX";
+      }
+    }
+    return { visible, mode, title, error };
+  }
+
+  private renderConnectionOverlay(overlay: {
+    visible: boolean; mode: "loading" | "error"; title: string; error: string | null;
+  }): ReactElement {
+    const { dashboard, hasSnapshot } = this.state;
+    const connection = dashboard.connection;
+    return (
+      <ConnectionOverlay
+        visible={overlay.visible}
+        mode={overlay.mode}
+        title={overlay.title}
+        error={overlay.error}
+        attempt={hasSnapshot ? connection.startupAttempt : 0}
+        nextRetryAt={hasSnapshot ? connection.nextRetryAt : null}
+        retryInProgress={hasSnapshot && connection.startupStatus === "starting" && connection.startupAttempt > 0}
+        onRetry={this.handleRetryConnection}
+      />
+    );
+  }
+
   /** 按当前导航渲染页面；所有页面共享同一份 dashboard 状态，切换不丢数据。 */
   private renderPage(): ReactElement {
     const { dashboard, page, theme, socketStatus } = this.state;
@@ -134,12 +220,16 @@ export class App extends Component<Record<string, never>, AppState> {
 
   public render(): ReactElement {
     const { dashboard, page, theme, socketStatus, switching } = this.state;
+    const overlay = this.connectionOverlayState();
     return (
       <AdminLayout
         page={page} state={dashboard} socketStatus={socketStatus} theme={theme} switching={switching}
         onNavigate={(next) => this.setState({ page: next })}
+        api={this.api}
         onSymbolChange={(symbol) => void this.handleSymbolChange(symbol)}
         onThemeToggle={this.handleThemeToggle}
+        overlay={this.renderConnectionOverlay(overlay)}
+        overlayActive={overlay.visible}
       >
         {this.renderPage()}
       </AdminLayout>

@@ -11,7 +11,7 @@ export type TradingPlatform = "okx";
 
 export interface PlatformRuntime {
   platform: TradingPlatform;
-  mode: string;
+  mode: "live";
   client: OkxClient;
   config: OkxConfig;
   symbol: string;

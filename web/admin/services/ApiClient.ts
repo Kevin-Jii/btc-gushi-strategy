@@ -26,6 +26,19 @@ export class ApiClient {
     return (await response.json()) as DashboardState;
   }
 
+  /** 查询 OKX 可用交易对列表（后端带 10 分钟缓存）；失败抛带后端原因的 Error。 */
+  public async getInstruments(): Promise<DashboardState["instruments"]> {
+    const response = await fetch("/api/instruments");
+    const data = (await response.json().catch(() => ({}))) as DashboardState["instruments"] & { error?: string };
+    if (!response.ok) throw new Error(data.error ?? `查询币种失败（${response.status}）`);
+    return data;
+  }
+
+  /** 立即重试连接 OKX：后端取消等待中的自动重试并马上再试，防并发由后端保证；返回当前状态，恢复进度经推送回流。 */
+  public retryConnection(): Promise<DashboardState> {
+    return this.post<DashboardState>("/api/retry-connection", {});
+  }
+
   public switchSymbol(symbol: string): Promise<DashboardState> {
     return this.post<DashboardState>("/api/symbol", { symbol });
   }

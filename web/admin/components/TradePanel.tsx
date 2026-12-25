@@ -171,11 +171,11 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
           {s.reviewText && <div className="small muted">{s.reviewText}</div>}
           <div className="row">
             <button className="btn" disabled={s.submitting} onClick={() => void this.review()}>AI 仓位审核</button>
-            <button className="btn success" disabled={s.submitting || !s.reviewed || !s.tradePassword} onClick={() => void this.buy()}>确认开多</button>
+            <button className="btn success" disabled={s.submitting || !s.reviewed || !s.tradePassword} onClick={() => void this.buy()}>确认开多（真实资金）</button>
             <button className="btn danger" disabled={s.submitting} onClick={() => void this.sell()}>平仓卖出</button>
           </div>
           <div className="small muted">
-            环境：{state.mode === "live" ? "实盘" : "模拟"} · 可用 {state.account.quoteFree.toFixed(2)} {state.account.quoteAsset}
+            环境：实盘（真实资金，下单即真实成交） · 可用 {state.account.quoteFree.toFixed(2)} {state.account.quoteAsset}
           </div>
         </div>
       </GlassCard>

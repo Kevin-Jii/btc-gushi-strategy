@@ -90,11 +90,6 @@ public static evaluateRiskExit(
 /** 将冷却期记录从策略和订单模拟中独立出来。 */
 }
 
-export const checkFixedStopLoss = RiskExitEvaluator.checkFixedStopLoss;
-export const calculateTrailingStop = RiskExitEvaluator.calculateTrailingStop;
-export const checkTrailingStop = RiskExitEvaluator.checkTrailingStop;
-export const checkSupportBreak = RiskExitEvaluator.checkSupportBreak;
-export const checkTrendFailure = RiskExitEvaluator.checkTrendFailure;
 export const evaluateRiskExit = RiskExitEvaluator.evaluateRiskExit;
 
 /**

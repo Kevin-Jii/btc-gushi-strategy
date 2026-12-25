@@ -139,9 +139,5 @@ public static formatPerformance(report: PerformanceReport): string {
 }
 }
 
-export const calculateEquityReturns = PerformanceCalculator.calculateEquityReturns;
-export const calculateMaxDrawdown = PerformanceCalculator.calculateMaxDrawdown;
-export const calculateAnnualizedReturn = PerformanceCalculator.calculateAnnualizedReturn;
-export const calculateSharpeRatio = PerformanceCalculator.calculateSharpeRatio;
 export const calculatePerformance = PerformanceCalculator.calculatePerformance;
 export const formatPerformance = PerformanceCalculator.formatPerformance;

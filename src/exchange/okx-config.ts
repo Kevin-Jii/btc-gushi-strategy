@@ -1,12 +1,12 @@
 /**
- * OKX 配置：demo/live 模式、交易对与杠杆等环境装配。
- *  * 主要 class：OkxConfigFactory。live 必须显式确认变量，防止误上实盘。
+ * OKX 配置：只跑实盘（模拟盘已取消），交易对与杠杆等环境装配。
+ * 主要 class：OkxConfigFactory。实盘必须显式确认变量，防止误启动真实资金交易。
  */
 import type { StrategyConfig } from "../config/strategy.config.js";
 import { ChartInterval } from "./interval.js";
 
-/** OKX 的运行环境；demo 使用 OKX 模拟盘，live 使用真实现货账户。 */
-export type OkxMode = "demo" | "live";
+/** OKX 运行环境固定为实盘；保留字面量类型供状态回传与订单落库标识。 */
+export type OkxMode = "live";
 
 export interface OkxConfig {
   mode: OkxMode;
@@ -23,7 +23,7 @@ export interface OkxConfig {
 }
 
 /**
- * OKX 配置工厂：从环境变量装配 demo/live 配置并做必填校验；live 必须显式确认变量，防止误上实盘。
+ * OKX 配置工厂：从环境变量装配实盘配置并做必填校验；必须显式确认变量，防止误启动。
  */
 export class OkxConfigFactory {
 private static required(name: string, value: string | undefined): string {
@@ -43,11 +43,16 @@ public static createOkxConfig(
   env: NodeJS.ProcessEnv = process.env,
   strategy: StrategyConfig,
 ): OkxConfig {
-  const mode = (env.OKX_MODE ?? "demo").toLowerCase();
-  if (mode !== "demo" && mode !== "live") throw new Error("OKX_MODE must be demo or live");
-  if (mode === "live" && env.OKX_LIVE_CONFIRM !== "I_UNDERSTAND_LIVE_TRADING") {
-    throw new Error("OKX live trading requires OKX_LIVE_CONFIRM=I_UNDERSTAND_LIVE_TRADING");
+  // 模拟盘已取消：OKX_MODE 不再需要；若仍设为 demo 等非 live 值，明确报错而不是静默切环境。
+  const legacyMode = env.OKX_MODE?.trim().toLowerCase();
+  if (legacyMode && legacyMode !== "live") {
+    throw new Error("模拟盘已取消，本项目只跑实盘：请删除 .env 中的 OKX_MODE，填实盘 API Key，并设置 OKX_LIVE_CONFIRM=I_UNDERSTAND_LIVE_TRADING");
   }
+  // 安全确认保留：没有这一行不启动，避免误用真实资金。
+  if (env.OKX_LIVE_CONFIRM !== "I_UNDERSTAND_LIVE_TRADING") {
+    throw new Error("只跑实盘且未确认：请在 .env 中加一行 OKX_LIVE_CONFIRM=I_UNDERSTAND_LIVE_TRADING（确认使用真实资金）后再启动");
+  }
+  const mode: OkxMode = "live";
   const positionFraction = OkxConfigFactory.numberEnv("OKX_POSITION_FRACTION", env.OKX_POSITION_FRACTION, strategy.targetPercent);
   if (positionFraction <= 0 || positionFraction > 1) throw new Error("OKX_POSITION_FRACTION must be in the range (0, 1]");
   const instrumentType = (env.OKX_INSTRUMENT_TYPE ?? "SWAP").trim().toUpperCase();

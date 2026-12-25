@@ -283,4 +283,3 @@ public static buildSimpleContext(
 }
 }
 
-export const buildSimpleContext = SimpleContextFactory.buildSimpleContext;

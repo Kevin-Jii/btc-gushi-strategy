@@ -189,7 +189,4 @@ public static evaluateStrategyAtIndex(
 }
 }
 
-export const buildGushiContext = StrategyEngine.buildGushiContext;
-export const generateSignal = StrategyEngine.generateSignal;
-export const checkTrendFilter = StrategyEngine.checkTrendFilter;
 export const evaluateStrategyAtIndex = StrategyEngine.evaluateStrategyAtIndex;

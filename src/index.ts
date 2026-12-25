@@ -16,7 +16,7 @@ import { createPlatformRuntime } from "./exchange/platform-factory.js";
 import { createLangChainAdvisorConfig, LangChainAdvisor } from "./ai/langchain-advisor.js";
 
 /**
- * 命令行应用：回测入口与 OKX demo/live 启动装配。live 模式的安全确认在配置层校验，此处不绕过。
+ * 命令行应用：回测入口与 OKX 实盘启动装配（模拟盘已取消）。实盘安全确认在配置层校验，此处不绕过。
  */
 export class CliApplication {
 private static optionalNumber(value: string | undefined): number | undefined {
@@ -59,12 +59,8 @@ public static main(argv: string[] = process.argv): number {
 }
 
 /** 启动 OKX 现货策略 */
-public static async runOkxCommand(mode?: "demo" | "live"): Promise<void> {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    TRADING_PLATFORM: "okx",
-    ...(mode ? { OKX_MODE: mode } : {})
-  };
+public static async runOkxCommand(): Promise<void> {
+  const env: NodeJS.ProcessEnv = { ...process.env, TRADING_PLATFORM: "okx" };
   const runtime = createPlatformRuntime(env, createStrategyConfig());
   const aiAdvisor = new LangChainAdvisor(createLangChainAdvisorConfig(env));
   const trader = new LiveTrader(runtime.client, {
@@ -82,7 +78,7 @@ public static async runOkxCommand(mode?: "demo" | "live"): Promise<void> {
     throw new Error("OKX_HISTORY_LIMIT must be an integer between 130 and 1000");
   }
   await trader.start(historyLimit);
-  logger.info(`OKX ${runtime.mode} stream is running for ${runtime.symbol}. Press Ctrl+C to stop.`);
+  logger.info(`OKX 实盘 stream is running for ${runtime.symbol}（真实资金）. Press Ctrl+C to stop.`);
   const shutdown = async (): Promise<void> => {
     await trader.stop();
     process.exitCode = 0;
@@ -92,15 +88,15 @@ public static async runOkxCommand(mode?: "demo" | "live"): Promise<void> {
 }
 }
 
-export const main = CliApplication.main;
-export const runOkxCommand = CliApplication.runOkxCommand;
 
 // 被测试或仪表盘导入时，不要自动运行 CLI。
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const command = process.argv[2];
-  if (command === "okx" || command === "okx-demo" || command === "okx-live") {
-    const mode = command === "okx-demo" ? "demo" : command === "okx-live" ? "live" : undefined;
-    void CliApplication.runOkxCommand(mode).catch((error: unknown) => {
+  if (command === "okx-demo") {
+    logger.error("模拟盘已取消，本项目只跑实盘：请用 npm run okx-live，并确认 .env 已填实盘 Key 与 OKX_LIVE_CONFIRM。");
+    process.exitCode = 1;
+  } else if (command === "okx" || command === "okx-live") {
+    void CliApplication.runOkxCommand().catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       logger.error(message);
       process.exitCode = 1;

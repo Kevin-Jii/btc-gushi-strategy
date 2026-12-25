@@ -37,6 +37,8 @@ export class LiveTrader {
   private lastAction: LiveTraderAction | null = null;
   private marketConnected = false;
   private userDataConnected = false;
+  /** 是否已完成启动且行情订阅有效；供仪表盘判断初始化是否真正恢复。 */
+  private started = false;
   private aiValidation: AiValidation | null = null;
   private readonly aiHistory: AiValidation[] = [];
   private entryOrderId: string | null = null;
@@ -47,8 +49,11 @@ export class LiveTrader {
   private readonly strategyEvaluations: Partial<Record<"gushi-ma" | "macd-kdj-momentum", StrategyEvaluation>> = {};
   private positionStrategyId: "gushi-ma" | "macd-kdj-momentum" | null = null;
   private readonly tradeLock = new TradeLock();
-  /** 周期/交易对切换串行链：连点或并发请求排队执行，防两路 start 交错、流泄漏。 */
-  private switchChain: Promise<void> = Promise.resolve();
+  /**
+   * 生命周期串行链：启动、周期/交易对切换、停止全部排队执行。
+   * 后台自动重试与用户手动切换即使同时发生，也不会重复订阅或互相拆流。
+   */
+  private lifecycleChain: Promise<void> = Promise.resolve();
   private readonly evaluator: LiveStrategyEvaluator;
 
   /** 交易串行锁入口：手动/自动/平仓排队执行，杜绝并发重复下单。 */
@@ -66,12 +71,16 @@ export class LiveTrader {
     this.executor = new OrderExecutor(client, this.currentSymbol);
   }
 
+  /** 生命周期操作统一入队；单次失败不堵死后续操作，错误仍抛给本次调用方。 */
+  private enqueueLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.lifecycleChain.catch(() => undefined).then(operation);
+    this.lifecycleChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   /** 切换 K 线周期（含 1m）；串行执行，失败回滚到原周期，不留半死状态。 */
   public switchInterval(interval: string, historyLimit = ChartInterval.HISTORY_LIMIT): Promise<void> {
-    const run = this.switchChain.then(() => this.switchIntervalLocked(interval, historyLimit));
-    // 链上吞掉单次失败，避免一次切换报错堵死后续切换；错误仍抛给本次调用方。
-    this.switchChain = run.catch(() => undefined);
-    return run;
+    return this.enqueueLifecycle(() => this.switchIntervalLocked(interval, historyLimit));
   }
 
   private async switchIntervalLocked(interval: string, historyLimit: number): Promise<void> {
@@ -79,7 +88,7 @@ export class LiveTrader {
     const normalized = ChartInterval.normalize(interval);
     if (this.enabledStrategyIds.has("macd-kdj-momentum") && !/^(5m|15m)$/.test(normalized)) throw new Error("MACD + KDJ 策略只支持 5m 或 15m 周期，请先停用该策略再切换");
     const previousInterval = this.client.interval ?? "1d";
-    if (normalized === previousInterval && this.stopMarketStream) return;
+    if (normalized === previousInterval && this.started) return;
     // 预加载新周期历史：拉不到就报错且不拆旧流（旧实现先拆流清数据、失败后界面全空）。
     try {
       await this.client.loadCandles(this.currentSymbol, normalized, historyLimit);
@@ -114,10 +123,17 @@ export class LiveTrader {
     this.latestEvaluation = null;
     this.lastCandleTimestamp = 0;
     this.lastEvaluatedCandleTimestamp = 0;
-    await this.start(historyLimit);
+    this.started = false;
+    // 已在生命周期队列内，必须调用 Locked 版本，不能再入队等自己。
+    await this.startLocked(historyLimit);
   }
 
-  public async switchSymbol(symbol: string, historyLimit = 300): Promise<void> {
+  /** 切换交易对；与后台重试/周期切换共用生命周期队列，避免并发拆建订阅。 */
+  public switchSymbol(symbol: string, historyLimit = 300): Promise<void> {
+    return this.enqueueLifecycle(() => this.switchSymbolLocked(symbol, historyLimit));
+  }
+
+  private async switchSymbolLocked(symbol: string, historyLimit = 300): Promise<void> {
     const nextSymbol = symbol.trim().toUpperCase();
     if (!/^[A-Z0-9]+-[A-Z0-9]+(?:-[A-Z0-9]+)?$/.test(nextSymbol)) throw new Error("Invalid OKX instrument");
     if (this.stopMarketStream) await this.stopMarketStream();
@@ -139,10 +155,13 @@ export class LiveTrader {
     this.entryOrderId = null;
     this.manualReviewFingerprint = null;
     this.manualReviewResult = null;
-    await this.start(historyLimit);
+    this.started = false;
+    await this.startLocked(historyLimit);
   }
 
   public get symbol(): string { return this.currentSymbol; }
+  /** 交易服务是否已成功启动；后台重试据此决定是否停止重试。 */
+  public get isStarted(): boolean { return this.started; }
   public get isAutomationEnabled(): boolean { return this.automationEnabled; }
   public get activeStrategyIds(): Array<"gushi-ma" | "macd-kdj-momentum"> { return [...this.enabledStrategyIds]; }
   public get strategyNames(): Record<"gushi-ma" | "macd-kdj-momentum", string> { return { "gushi-ma": "葛氏八法则 · MA 趋势", "macd-kdj-momentum": "MACD + KDJ 动量策略" }; }
@@ -197,8 +216,37 @@ export class LiveTrader {
     return this.runAiReview(closedCandle, this.latestEvaluation, true, intent);
   }
 
-  /** 启动前加载足够的历史数据，使 MA120 和 G 规则立即可用。 */
-  public async start(historyLimit = 300): Promise<void> {
+  /**
+   * 启动交易服务；重复调用只入队一次有效启动，已启动时直接返回。
+   * 与手动切换/停止串行，避免后台重试时重复订阅行情和账户流。
+   */
+  public start(historyLimit = 300): Promise<void> {
+    return this.enqueueLifecycle(() => this.startLocked(historyLimit));
+  }
+
+  /** 真正执行启动：先清理上次失败残留，再加载规则/历史并建立订阅。 */
+  private async startLocked(historyLimit = 300): Promise<void> {
+    if (this.started) return;
+    try {
+      // 上次可能在历史加载后、订阅前失败；重试前清掉半成品状态，防 K 线重复叠加。
+      if (this.stopMarketStream) await this.stopMarketStream();
+      if (this.stopUserStream) await this.stopUserStream();
+      this.stopMarketStream = null;
+      this.stopUserStream = null;
+      this.marketConnected = false;
+      this.userDataConnected = false;
+      this.candles.length = 0;
+      this.latestCandle = null;
+      this.latestEvaluation = null;
+      this.lastCandleTimestamp = 0;
+      this.lastEvaluatedCandleTimestamp = 0;
+      delete this.strategyEvaluations["gushi-ma"];
+      delete this.strategyEvaluations["macd-kdj-momentum"];
+      this.evaluator.reset(this.options.config);
+    } catch (error) {
+      throw new Error(`清理上次启动残留失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
     try {
       await this.executor.loadRules();
     } catch (error) {
@@ -244,8 +292,21 @@ export class LiveTrader {
       this.stopUserStream = null;
       this.userDataConnected = false;
     }
+    this.started = true;
     logger.info(`Live trader started for ${this.currentSymbol}`);
     this.emitUpdate();
+    } catch (error) {
+      // 任一步失败都拆掉可能已建立的订阅并复位，后台下次重试从干净状态开始。
+      this.started = false;
+      this.marketConnected = false;
+      this.userDataConnected = false;
+      const stopMarket = this.stopMarketStream;
+      const stopUser = this.stopUserStream;
+      this.stopMarketStream = null;
+      this.stopUserStream = null;
+      await Promise.allSettled([stopMarket?.(), stopUser?.()]);
+      throw error;
+    }
   }
 
   /** 委托评估器对单策略做收盘评估；口径见 LiveStrategyEvaluator。 */
@@ -486,12 +547,16 @@ export class LiveTrader {
     });
   }
 
-  public async stop(): Promise<void> {
-    if (this.stopMarketStream) await this.stopMarketStream();
-    if (this.stopUserStream) await this.stopUserStream();
-    this.marketConnected = false;
-    this.userDataConnected = false;
-    this.stopMarketStream = null;
-    this.stopUserStream = null;
+  /** 停止服务；排在正在进行的启动/切换之后，避免边启动边拆流。 */
+  public stop(): Promise<void> {
+    return this.enqueueLifecycle(async () => {
+      if (this.stopMarketStream) await this.stopMarketStream();
+      if (this.stopUserStream) await this.stopUserStream();
+      this.started = false;
+      this.marketConnected = false;
+      this.userDataConnected = false;
+      this.stopMarketStream = null;
+      this.stopUserStream = null;
+    });
   }
 }

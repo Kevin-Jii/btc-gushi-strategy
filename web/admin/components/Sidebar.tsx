@@ -1,7 +1,8 @@
 /**
- * Sidebar —— 后台左侧导航栏。
- * 职责：展示品牌、页面导航（总览/持仓与账户/策略信号/AI 审核/运行日志），
- * 底部常驻连接状态与运行环境（模拟/实盘），保证任何页面都能一眼看到风险状态。
+ * Sidebar —— 后台左侧导航栏（位于顶部通栏 navbar 之下）。
+ * 职责：页面导航（总览/持仓与账户/策略信号/AI 审核/运行日志），
+ * 品牌图标/标题/副标题已按用户要求删除，不再展示；
+ * 底部常驻连接状态与运行环境（实盘警示），保证任何页面都能一眼看到风险状态。
  * 协作：由 layout/AdminLayout 渲染；页面切换通过 onNavigate 回调上报给 App 统一管理。
  */
 import { Component } from "react";
@@ -33,15 +34,18 @@ export class Sidebar extends Component<SidebarProps> {
   public render(): ReactElement {
     const { page, state, socketStatus, onNavigate } = this.props;
     const socketLabel = socketStatus === "connected" ? "推送已连接" : socketStatus === "connecting" ? "推送连接中" : "推送已断开";
+    // 初始化失败时常驻显示后台重试进度，用户换好代理节点后能看到自动恢复。
+    const connection = state.connection;
+    const retryTime = connection.nextRetryAt
+      ? new Date(connection.nextRetryAt).toLocaleTimeString("zh-CN", { hour12: false })
+      : null;
+    const serviceLabel = connection.startupStatus === "retrying"
+      ? `连接错误 · 重试中（${connection.startupAttempt} 次${retryTime ? ` · ${retryTime} 再试` : ""}）`
+      : connection.startupStatus === "starting"
+        ? connection.startupAttempt > 0 ? `连接错误 · 正在重试（第 ${connection.startupAttempt + 1} 次）` : "交易服务连接中"
+        : connection.startupStatus === "stopped" ? "交易服务已停止" : "交易服务正常";
     return (
       <aside className="glass sidebar">
-        <div className="logo">
-          <div className="logo-badge">₿</div>
-          <div className="logo-text">
-            <h1>量化交易后台</h1>
-            <small>{state.platform.toUpperCase()} · {state.symbol}</small>
-          </div>
-        </div>
         {this.items.map((item) => (
           <button
             key={item.page}
@@ -57,6 +61,10 @@ export class Sidebar extends Component<SidebarProps> {
             <span className={`dot ${socketStatus === "connected" ? "on" : "off"}`} />
             {socketLabel}
           </span>
+          <span title={connection.error ?? undefined}>
+            <span className={`dot ${connection.startupStatus === "ready" ? "on" : "off"}`} />
+            {serviceLabel}
+          </span>
           <span>
             <span className={`dot ${state.connection.market ? "on" : "off"}`} />
             行情 {state.connection.market ? "正常" : "断开"}
@@ -65,8 +73,8 @@ export class Sidebar extends Component<SidebarProps> {
             <span className={`dot ${state.connection.userData ? "on" : "off"}`} />
             账户流 {state.connection.userData ? "正常" : "断开"}
           </span>
-          <span className={`badge ${state.mode === "live" ? "live" : "demo"}`} style={{ textAlign: "center" }}>
-            {state.mode === "live" ? "实盘环境" : "模拟环境"}
+          <span className="badge live" style={{ textAlign: "center" }} title="真实资金交易">
+            实盘环境 · 真实资金
           </span>
         </div>
       </aside>

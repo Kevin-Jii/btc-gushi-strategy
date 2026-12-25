@@ -123,5 +123,4 @@ public static createHoldSignal(
 }
 }
 
-export const createStrategyEvaluation = StrategySignalFactory.createStrategyEvaluation;
 export const createHoldSignal = StrategySignalFactory.createHoldSignal;

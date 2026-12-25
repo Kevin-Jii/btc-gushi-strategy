@@ -66,7 +66,7 @@ export interface DashboardActivity {
 
 export interface DashboardState {
   updatedAt: number;
-  mode: "testnet" | "demo" | "live";
+  mode: "live";
   platform: "okx";
   symbol: string;
   interval: string;
@@ -76,6 +76,14 @@ export interface DashboardState {
     userData: boolean;
     lastAccountUpdate: number;
     error: string | null;
+    /** 交易服务启动状态：starting=首次/正在重试初始化，retrying=已失败并等待后台自动重试。 */
+    startupStatus: "starting" | "ready" | "retrying" | "stopped";
+    /** 已连续失败的初始化次数；成功恢复后清零。 */
+    startupAttempt: number;
+    /** 下一次后台重试的 Unix 毫秒时间；非等待重试状态为 null。 */
+    nextRetryAt: number | null;
+    /** 本轮等待时长（毫秒），前端据此展示“多久后再试”。 */
+    retryDelayMs: number | null;
   };
   market: {
     latestPrice: number;

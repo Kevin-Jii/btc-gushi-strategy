@@ -15,9 +15,6 @@ export type { GushiStrategyConfig, GushiContext } from "./gushi/index.js";
 // 保留旧接口以兼容现有代码
 export {
   evaluateStrategyAtIndex,
-  generateSignal,
-  buildGushiContext,
-  checkTrendFilter,
   StrategyEngine,
   type StrategyEvaluation,
 } from "./strategy.js";

@@ -31,7 +31,7 @@ private static intervalMilliseconds(interval: string): number {
 }
 
 private static baseAsset(instId: string, quoteAsset: string): string {
-  return instId.endsWith(`-${quoteAsset}`) ? instId.slice(0, -(quoteAsset.length + 1)) : instId.split("-")[0] ?? "BTC";
+  return instId.endsWith(`-${quoteAsset}`) ? instId.slice(0, -(quoteAsset.length + 1)) : instId.split("-")[0] ?? "";
 }
 
 
@@ -58,11 +58,14 @@ private static baseAsset(instId: string, quoteAsset: string): string {
     return rows.flatMap((row): SpotInstrument[] => {
       const symbol = String(row.instId ?? "");
       const state = String(row.state ?? "");
-      const quote = String(row.quoteCcy ?? "").toUpperCase();
+      // SWAP 的 baseCcy/quoteCcy 为空：基础币在 ctValCcy、计价/结算币在 settleCcy，
+      // 再兜底从 instId 拆（BTC-USDT-SWAP -> BTC/USDT），否则 USDT 过滤会把永续列表滤空。
+      const parts = symbol.split("-");
+      const quote = String(row.quoteCcy || row.settleCcy || parts[1] || "").toUpperCase();
       if (!symbol || state !== "live" || (quoteAsset && quote !== quoteAsset.toUpperCase())) return [];
       return [{
         symbol,
-        baseAsset: String(row.baseCcy ?? symbol.split("-")[0] ?? ""),
+        baseAsset: String(row.baseCcy || row.ctValCcy || parts[0] || ""),
         quoteAsset: quote,
         state,
         tickSize: OkxClient.asNumber(row.tickSz),
@@ -71,7 +74,11 @@ private static baseAsset(instId: string, quoteAsset: string): string {
         minNotional: OkxClient.asNumber(row.minSz),
         contractValue: this.config.instrumentType === "SWAP" ? OkxClient.asNumber(row.ctVal, 1) : 1,
       }];
-    }).sort((left, right) => left.symbol.localeCompare(right.symbol));
+    }).sort((left, right) => {
+      // 默认币种 BTC 置顶，其余按名称排序，方便选择器首屏定位。
+      const rank = (item: SpotInstrument): number => item.baseAsset === "BTC" ? 0 : 1;
+      return rank(left) - rank(right) || left.symbol.localeCompare(right.symbol);
+    });
   }
 
   public async getSymbolRules(symbol: string): Promise<SymbolRules> {
@@ -81,8 +88,9 @@ private static baseAsset(instId: string, quoteAsset: string): string {
     if (quantityStep <= 0) throw new Error(`OKX returned no valid lot size for ${symbol}`);
     return {
       symbol,
-      baseAsset: String(row.baseCcy ?? this.baseAssetName),
-      quoteAsset: String(row.quoteCcy ?? this.config.quoteAsset),
+      // 同 getSpotInstruments：SWAP 基础/计价币从 ctValCcy/settleCcy 或 instId 推导，不写死币种。
+      baseAsset: String(row.baseCcy || row.ctValCcy || symbol.split("-")[0] || this.baseAssetName),
+      quoteAsset: String(row.quoteCcy || row.settleCcy || symbol.split("-")[1] || this.config.quoteAsset),
       quantityStep,
       minQuantity: OkxClient.asNumber(row.minSz),
       maxQuantity: OkxClient.asNumber(row.maxLmtSz ?? row.maxMktSz, Number.POSITIVE_INFINITY),
@@ -314,7 +322,6 @@ private static baseAsset(instId: string, quoteAsset: string): string {
 
   private async request(endpoint: string, method: "GET" | "POST", body = "", authHeaders: Record<string, string> = {}): Promise<JsonRecord> {
     const headers: Record<string, string> = { "Content-Type": "application/json", ...authHeaders };
-    if (this.config.mode === "demo") headers["x-simulated-trading"] = "1";
     let response;
     try {
       response = await httpsRequestText(`${this.restBase}${endpoint}`, method, headers, method === "POST" ? body : "", 10_000);

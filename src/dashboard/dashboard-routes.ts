@@ -43,7 +43,9 @@ export class DashboardRoutes {
     "/api/backtest": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.backtest(await DashboardHttp.readBody(request))); } },
     "/api/trade-review": { method: "POST", handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.reviewManualTrade(await DashboardHttp.readBody(request))); } },
     "/api/trade": { method: "POST", handler: async (request, response) => { await runtime.manualTrade(await DashboardHttp.readBody(request)); DashboardHttp.json(response, 200, runtime.state()); } },
-    "/api/symbol": { method: "POST", handler: async (request, response) => { await runtime.switchSymbol(await DashboardHttp.readBody(request)); DashboardHttp.json(response, 200, runtime.state()); } },
+    "/api/symbol": { method: "POST", errorStatus: 400, handler: async (request, response) => { await runtime.switchSymbol(await DashboardHttp.readBody(request)); DashboardHttp.json(response, 200, runtime.state()); } },
+    // 立即重试连接：不等自动重试倒计时；只触发不等待结果，恢复进度经状态推送回流前端覆盖层。
+    "/api/retry-connection": { method: "POST", handler: async (_request, response) => { void runtime.retryStartupNow(); DashboardHttp.json(response, 200, runtime.state()); } },
     "/api/health": { method: "GET", handler: async (_request, response) => { DashboardHttp.json(response, 200, { ok: true, updatedAt: Date.now() }); } },
   };
   }

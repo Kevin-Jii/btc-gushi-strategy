@@ -1,9 +1,8 @@
 # BTC GuShi Strategy
 
 This project implements the quantitative GuShi MA strategy as a TypeScript
-backtesting engine and multi-platform spot executor. Binance remains supported;
-OKX Demo is available as a separate entry, and live trading requires an explicit
-confirmation environment variable.
+backtesting engine and OKX live executor. Live trading only （只跑实盘，模拟盘已取消）;
+startup requires an explicit confirmation environment variable.
 
 ## Run a backtest
 
@@ -47,32 +46,10 @@ npm run build
 npm test
 ```
 
-## Binance testnet and live trading
+## 交易所
 
-Copy `.env.example` to `.env`, then fill in a Binance API key and secret. Use
-the Spot Testnet key for testnet mode:
-
-```bash
-npm run testnet
-```
-
-The runner loads historical candles for indicator warm-up, processes only
-closed (`x=true`) WebSocket candles, and uses Binance `LOT_SIZE`,
-`MARKET_LOT_SIZE`, and notional filters before placing market orders. It also
-uses the signed WebSocket API user-data subscription and refreshes balances
-after filled orders.
-
-Real trading is disabled unless both the command and confirmation variable are
-explicit:
-
-```bash
-BINANCE_LIVE_CONFIRM=I_UNDERSTAND_LIVE_TRADING npm run live
-```
-
-Never put API credentials in source code or logs. `BINANCE_ADOPT_EXISTING_POSITION`
-is `false` by default; enabling it adopts the current base-asset balance on
-restart and marks its entry at the current price because exchange history is
-not assumed to belong to this strategy.
+当前只支持 OKX 实盘（见下方「OKX 实盘」）。策略只处理已收盘 K 线，
+下单前按交易所交易规则校验精度与最小下单量。密钥不要写进源码或日志。
 
 ## Start the visual dashboard
 
@@ -93,25 +70,28 @@ diagnostics. PostgreSQL persistence is enabled by default; set `DATABASE_URL` to
 Backtesting remains available through
 `npm run backtest -- data/btc-usdt/BTCUSDT-1d.csv`.
 
-## OKX Demo and live trading
+## OKX 实盘（只跑实盘）
 
-OKX is selected independently through `TRADING_PLATFORM=okx`. Configure an OKX
-API key, secret, and passphrase in `.env`. The Demo entry uses OKX simulated
-trading and does not share balances with Binance Testnet:
+模拟盘已取消，本项目只跑实盘，下单即真实资金成交。在 `.env` 中配置实盘
+API Key、Secret、Passphrase，并加确认行（没有不启动）：
 
-```bash
-TRADING_PLATFORM=okx OKX_MODE=demo npm run okx-demo
+```env
+OKX_API_KEY=
+OKX_API_SECRET=
+OKX_API_PASSPHRASE=
+OKX_LIVE_CONFIRM=I_UNDERSTAND_LIVE_TRADING
+# 直连 OKX 失败时走代理（端口以 Clash 实际混合端口为准）
+HTTPS_PROXY=http://127.0.0.1:7897
 ```
 
-The dashboard uses the same platform selection:
+启动：
 
 ```bash
-TRADING_PLATFORM=okx OKX_MODE=demo npm run start
+npm run dev        # 后台管理系统（先起后端再起前端）
+npm run okx-live   # 仅命令行策略
 ```
 
-For OKX live trading, use a mainnet OKX key and set
-`OKX_LIVE_CONFIRM=I_UNDERSTAND_LIVE_TRADING` before running `npm run okx-live`.
-Never place either exchange's credentials in frontend code.
+`OKX_MODE` 不再需要；若仍设为 demo 会明确报错。密钥只放本地 `.env`，不要写进前端代码。
 
 ## 代理（Clash 等）
 

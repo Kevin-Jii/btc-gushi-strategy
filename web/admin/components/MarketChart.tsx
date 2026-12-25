@@ -54,9 +54,10 @@ interface MarketChartState {
 }
 
 /** 均线配色：与毛玻璃主题协调，MA20 蓝 / MA60 橙 / MA120 紫，图例与线条同色。 */
-const MA_COLORS = { ma20: "#0071e3", ma60: "#ff9f0a", ma120: "#bf5af2" } as const;
-const UP_COLOR = "#30d158";
-const DOWN_COLOR = "#ff453a";
+// 均线/涨跌色：深浅共用一档降饱和色，深色下不荧光、浅色下可读
+const MA_COLORS = { ma20: "#4d9fff", ma60: "#e0a458", ma120: "#b18ce0" } as const;
+const UP_COLOR = "#4cc38a";
+const DOWN_COLOR = "#f26d6d";
 
 export class MarketChart extends Component<MarketChartProps, MarketChartState> {
   private readonly containerRef = createRef<HTMLDivElement>();
@@ -94,19 +95,19 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
       height: container.clientHeight || 600,
       layout: {
         background: { type: ColorType.Solid, color: "rgba(0,0,0,0)" },
-        textColor: dark ? "#d1d1d6" : "#6e6e73",
+        textColor: dark ? "rgba(235,235,245,0.72)" : "#6e6e73",
         fontFamily: "-apple-system, 'SF Pro Text', 'PingFang SC', sans-serif",
         fontSize: 12,
       },
       grid: {
-        vertLines: { color: dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.045)" },
-        horzLines: { color: dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.045)" },
+        vertLines: { color: dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.045)" },
+        horzLines: { color: dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.045)" },
       },
       // 十字光标吸附到 K 线收盘价，读数更稳；标签底色跟随主题。
       crosshair: {
         mode: CrosshairMode.Magnet,
-        vertLine: { color: dark ? "rgba(255,255,255,0.35)" : "rgba(0,0,0,0.3)", labelBackgroundColor: dark ? "#48484a" : "#636366" },
-        horzLine: { color: dark ? "rgba(255,255,255,0.35)" : "rgba(0,0,0,0.3)", labelBackgroundColor: dark ? "#48484a" : "#636366" },
+        vertLine: { color: dark ? "rgba(255,255,255,0.28)" : "rgba(0,0,0,0.3)", labelBackgroundColor: dark ? "#3a3f52" : "#636366" },
+        horzLine: { color: dark ? "rgba(255,255,255,0.28)" : "rgba(0,0,0,0.3)", labelBackgroundColor: dark ? "#3a3f52" : "#636366" },
       },
       // 价格千分位 + 两位小数；时间按本地时区显示（图表库默认 UTC，必须显式转换）。
       localization: {
@@ -171,10 +172,10 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
     if (prevProps.theme !== this.props.theme && this.chart) {
       const dark = this.props.theme === "dark";
       this.chart.applyOptions({
-        layout: { background: { type: ColorType.Solid, color: "rgba(0,0,0,0)" }, textColor: dark ? "#d1d1d6" : "#6e6e73" },
+        layout: { background: { type: ColorType.Solid, color: "rgba(0,0,0,0)" }, textColor: dark ? "rgba(235,235,245,0.72)" : "#6e6e73" },
         grid: {
-          vertLines: { color: dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.045)" },
-          horzLines: { color: dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.045)" },
+          vertLines: { color: dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.045)" },
+          horzLines: { color: dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.045)" },
         },
       });
     }
@@ -224,7 +225,7 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
     this.volumeSeries.setData(candles.map((c) => ({
       time: toTime(c.timestamp),
       value: c.volume,
-      color: c.close >= c.open ? "rgba(48,209,88,0.45)" : "rgba(255,69,58,0.45)",
+      color: c.close >= c.open ? "rgba(76,195,138,0.42)" : "rgba(242,109,109,0.42)",
     })));
     (Object.keys(MA_COLORS) as Array<keyof typeof MA_COLORS>).forEach((key) => {
       this.maSeries[key]?.setData(this.maCache[key]
@@ -258,12 +259,12 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
     if (this.resistanceLine) { this.candleSeries.removePriceLine(this.resistanceLine); this.resistanceLine = null; }
     if (support !== null) {
       this.supportLine = this.candleSeries.createPriceLine({
-        price: support, color: "#30d158", lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: "支撑",
+        price: support, color: "#4cc38a", lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: "支撑",
       });
     }
     if (resistance !== null) {
       this.resistanceLine = this.candleSeries.createPriceLine({
-        price: resistance, color: "#ff453a", lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: "阻力",
+        price: resistance, color: "#f26d6d", lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: "阻力",
       });
     }
   }

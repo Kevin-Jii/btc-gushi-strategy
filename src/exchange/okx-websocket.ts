@@ -11,7 +11,7 @@ import { createProxyAgent, describeProxy } from "../utils/proxy.js";
 /** OKX 原始 JSON 记录。 */
 export type OkxJsonRecord = Record<string, unknown>;
 
-/** WebSocket 连接器：一个实例对应一份 OKX 配置（demo/live 域名不同）。 */
+/** WebSocket 连接器：一个实例对应一份 OKX 实盘配置，固定连接实盘域名。 */
 export class OkxWebSocketConnector {
   public constructor(private readonly config: OkxConfig) {}
 
@@ -97,10 +97,9 @@ export class OkxWebSocketConnector {
 
 
   private openSocket(kind: "public" | "private"): WebSocket {
-    const host = this.config.mode === "demo" ? "wspap.okx.com" : "ws.okx.com";
+    // 只跑实盘：固定实盘 WS 域名，不带模拟盘标记头。
     const agent = createProxyAgent();
-    const socket = new WebSocket(`wss://${host}:8443/ws/v5/${kind}`, {
-      ...(this.config.mode === "demo" ? { headers: { "x-simulated-trading": "1" } } : {}),
+    const socket = new WebSocket(`wss://ws.okx.com:8443/ws/v5/${kind}`, {
       ...(agent ? { agent } : {}),
     });
     socket.on("error", () => undefined);

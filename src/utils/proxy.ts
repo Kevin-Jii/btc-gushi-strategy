@@ -98,7 +98,6 @@ public static httpsRequestText(
 }
 }
 
-export const proxyUrlFromEnv = ProxySupport.proxyUrlFromEnv;
 export const describeProxy = ProxySupport.describeProxy;
 export const createProxyAgent = ProxySupport.createProxyAgent;
 export const httpsRequestText = ProxySupport.httpsRequestText;

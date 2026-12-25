@@ -35,6 +35,5 @@ public static calculatePreviousExtreme(
 }
 }
 
-export const calculateAverage = VolumeIndicator.calculateAverage;
 export const calculatePreviousVolumeMA = VolumeIndicator.calculatePreviousVolumeMA;
 export const calculatePreviousExtreme = VolumeIndicator.calculatePreviousExtreme;
