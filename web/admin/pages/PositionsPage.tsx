@@ -31,7 +31,13 @@ export class PositionsPage extends Component<{ state: DashboardState }> {
         <GlassCard title="账户余额">
           {state.account.balances.length === 0 && <div className="empty">暂无余额数据（账户流未连接）</div>}
           {state.account.balances.length > 0 && (
-            <table>
+            /* table-wrap：窄屏横向滚动；3 列百分比列宽撑满容器 */
+            <div className="table-wrap">
+            <table className="table-compact">
+              <colgroup>
+                <col style={{ width: "40%" }} /><col style={{ width: "30%" }} />
+                <col style={{ width: "30%" }} />
+              </colgroup>
               <thead><tr><th>资产</th><th>可用</th><th>冻结</th></tr></thead>
               <tbody>
                 {state.account.balances.map((item) => (
@@ -43,6 +49,7 @@ export class PositionsPage extends Component<{ state: DashboardState }> {
                 ))}
               </tbody>
             </table>
+            </div>
           )}
         </GlassCard>
         <OrdersTable state={state} />

@@ -3,18 +3,94 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#080B12" />
+    <meta name="theme-color" content="#f4f5f7" />
     <meta name="description" content="BTC 永续合约量化交易控制台" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <title>BTC 葛氏策略控制台</title>
+    <script>
+      // React 挂载前先按已保存主题给页面定底色（与 App 的 admin-theme 同一口径，
+      // 默认浅色）：刷新时不先黑一下再变浅、也不先白一下再变深。
+      (function () {
+        var dark = false;
+        try { dark = window.localStorage.getItem("admin-theme") === "dark"; } catch (e) { /* 隐私模式读不到就用默认浅色 */ }
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        document.documentElement.style.colorScheme = dark ? "dark" : "light";
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", dark ? "#0a0a0b" : "#f4f5f7");
+      })();
+    </script>
     <style>
-      /* 只留底色防白闪，不放任何启动动画：全站唯一的 loading 动画是
-         React 挂载后的全屏 ConnectionOverlay，避免先后出现两个加载动画。 */
-      html, body { margin: 0; background: #080B12; }
+      /* 首屏占位：与挂载后 ConnectionOverlay 同风格（同卡片尺寸/单环/字号），
+         刷新与热更新整页重挂载期间 DOM 不为空、不露黑底；React 首次渲染
+         整体替换 #root 内容，占位随之消失，与覆盖层无缝衔接、不算两个动画。
+         颜色写死为 glass.css 令牌值（此处 CSS 还没加载，不能用变量）。 */
+      html, body { margin: 0; background: #f4f5f7; }
+      html[data-theme="dark"], html[data-theme="dark"] body { background: #0a0a0b; }
+      .boot-placeholder {
+        position: fixed; inset: 0; display: grid; place-items: center; padding: 24px;
+        font-family: -apple-system, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+      }
+      .boot-card {
+        width: min(480px, 100%); padding: 32px 28px 24px; text-align: center;
+        display: grid; justify-items: center; gap: 10px; border-radius: 6px;
+        background: #ffffff; border: 1px solid rgba(0, 0, 0, 0.08);
+      }
+      html[data-theme="dark"] .boot-card { background: #121214; border-color: rgba(255, 255, 255, 0.09); }
+      .boot-orbit { position: relative; width: 76px; height: 76px; margin-bottom: 4px; }
+      .boot-ring {
+        position: absolute; inset: 0; border-radius: 50%;
+        border: 3px solid rgba(47, 111, 237, 0.18); border-top-color: #2f6fed;
+        animation: boot-spin 1.4s linear infinite;
+      }
+      html[data-theme="dark"] .boot-ring { border-color: rgba(77, 141, 255, 0.18); border-top-color: #4d8dff; }
+      .boot-core {
+        position: absolute; inset: 18px; border-radius: 50%;
+        display: grid; place-items: center; font-size: 12px; font-weight: 700;
+        letter-spacing: .06em; color: #16181d;
+        background: #eef0f3; border: 1px solid rgba(0, 0, 0, 0.08);
+      }
+      html[data-theme="dark"] .boot-core { color: #f2f2f2; background: #1a1a1c; border-color: rgba(255, 255, 255, 0.09); }
+      @keyframes boot-spin { to { transform: rotate(360deg); } }
+      .boot-title { margin: 0; font-size: 18px; font-weight: 600; color: #16181d; }
+      html[data-theme="dark"] .boot-title { color: #f2f2f2; }
+      .boot-subtitle { margin: 0; font-size: 13px; color: #5c6270; }
+      html[data-theme="dark"] .boot-subtitle { color: #a6a6a6; }
+      .boot-reload {
+        display: none; margin-top: 6px; min-width: 150px; padding: 7px 14px;
+        border: none; border-radius: 6px; background: #2f6fed; color: #fff;
+        font-size: 13px; font-weight: 500; cursor: pointer;
+      }
+      html[data-theme="dark"] .boot-reload { background: #4d8dff; }
+      @media (prefers-reduced-motion: reduce) { .boot-ring { animation: none; } }
     </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot-placeholder" id="boot-placeholder" role="status" aria-label="正在加载">
+        <div class="boot-card">
+          <div class="boot-orbit" aria-hidden="true">
+            <span class="boot-ring"></span>
+            <span class="boot-core">OKX</span>
+          </div>
+          <h2 class="boot-title">正在加载</h2>
+          <p class="boot-subtitle" id="boot-subtitle">正在建立行情与账户连接，请稍候…</p>
+          <button type="button" class="boot-reload" id="boot-reload" onclick="window.location.reload()">重新加载</button>
+        </div>
+      </div>
+    </div>
+    <script>
+      // 模块加载失败/JS 崩溃在挂载前时占位会一直转：12 秒未被 React 替换
+      // 就改成超时提示 + 重新加载按钮，绝不黑屏无提示。正常挂载后占位
+      // 已被替换，下面的判断直接跳过。
+      window.setTimeout(function () {
+        var placeholder = document.getElementById("boot-placeholder");
+        if (!placeholder) return;
+        var subtitle = document.getElementById("boot-subtitle");
+        if (subtitle) subtitle.textContent = "加载时间较长，可能是前端服务未启动或网络异常，请重新加载。";
+        var button = document.getElementById("boot-reload");
+        if (button) button.style.display = "block";
+      }, 12000);
+    </script>
     <script type="module" src="/web/main.tsx"></script>
   </body>
 </html>

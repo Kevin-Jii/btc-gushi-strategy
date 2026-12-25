@@ -41,17 +41,25 @@ export class StrategyList extends Component<{ state: DashboardState }> {
         <GlassCard title="执行绩效">
           {executions.length === 0 && <div className="empty">暂无执行实例</div>}
           {executions.length > 0 && (
+            /* table-wrap：窄屏横向滚动；colgroup 百分比列宽撑满容器 */
+            <div className="table-wrap">
             <table>
+              <colgroup>
+                <col style={{ width: "17%" }} /><col style={{ width: "17%" }} />
+                <col style={{ width: "10%" }} /><col style={{ width: "14%" }} />
+                <col style={{ width: "12%" }} /><col style={{ width: "12%" }} />
+                <col style={{ width: "9%" }} /><col style={{ width: "9%" }} />
+              </colgroup>
               <thead>
-                <tr><th>策略</th><th>交易对/周期</th><th>状态</th><th>最近信号</th><th>已实现</th><th>未实现</th><th>胜率</th><th>盈亏比</th></tr>
+                <tr><th>策略</th><th className="align-left">交易对/周期</th><th className="align-left">状态</th><th className="align-left">最近信号</th><th>已实现</th><th>未实现</th><th>胜率</th><th>盈亏比</th></tr>
               </thead>
               <tbody>
                 {executions.map((item, index) => (
                   <tr key={`${item.strategyId}-${index}`}>
                     <td>{item.strategyName}</td>
-                    <td className="small">{item.symbol} · {item.interval}</td>
-                    <td>{item.status}</td>
-                    <td>{item.lastSignal ?? "--"}</td>
+                    <td className="small align-left">{item.symbol} · {item.interval}</td>
+                    <td className="align-left">{item.status}</td>
+                    <td className="align-left">{item.lastSignal ?? "--"}</td>
                     <td className={item.realizedProfit >= 0 ? "up" : "down"}>{FormatService.signed(item.realizedProfit)}</td>
                     <td className={item.unrealizedProfit >= 0 ? "up" : "down"}>{FormatService.signed(item.unrealizedProfit)}</td>
                     <td>{item.winRatePct.toFixed(1)}%</td>
@@ -60,6 +68,7 @@ export class StrategyList extends Component<{ state: DashboardState }> {
                 ))}
               </tbody>
             </table>
+            </div>
           )}
         </GlassCard>
       </div>

@@ -17,15 +17,23 @@ export class PositionsTable extends Component<{ state: DashboardState }> {
       <GlassCard title="交易所持仓">
         {positions.length === 0 && <div className="empty">当前无持仓</div>}
         {positions.length > 0 && (
+          /* table-wrap：窄屏横向滚动；colgroup 百分比列宽撑满容器 */
+          <div className="table-wrap">
           <table>
+            <colgroup>
+              <col style={{ width: "16%" }} /><col style={{ width: "8%" }} />
+              <col style={{ width: "12%" }} /><col style={{ width: "14%" }} />
+              <col style={{ width: "14%" }} /><col style={{ width: "16%" }} />
+              <col style={{ width: "8%" }} /><col style={{ width: "12%" }} />
+            </colgroup>
             <thead>
-              <tr><th>交易对</th><th>方向</th><th>数量</th><th>开仓价</th><th>标记价</th><th>未实现盈亏</th><th>杠杆</th><th>强平价</th></tr>
+              <tr><th>交易对</th><th className="align-left">方向</th><th>数量</th><th>开仓价</th><th>标记价</th><th>未实现盈亏</th><th>杠杆</th><th>强平价</th></tr>
             </thead>
             <tbody>
               {positions.map((item, index) => (
                 <tr key={`${item.symbol}-${index}`}>
                   <td>{item.symbol}</td>
-                  <td className={item.side === "long" ? "up" : "down"}>{item.side === "long" ? "多" : "空"}</td>
+                  <td className={`align-left ${item.side === "long" ? "up" : "down"}`}>{item.side === "long" ? "多" : "空"}</td>
                   <td>{FormatService.quantity(item.quantity)}</td>
                   <td>{FormatService.price(item.entryPrice)}</td>
                   <td>{FormatService.price(item.markPrice)}</td>
@@ -36,6 +44,7 @@ export class PositionsTable extends Component<{ state: DashboardState }> {
               ))}
             </tbody>
           </table>
+          </div>
         )}
       </GlassCard>
     );

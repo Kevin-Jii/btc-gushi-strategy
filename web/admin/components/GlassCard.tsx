@@ -22,7 +22,7 @@ export class GlassCard extends Component<GlassCardProps> {
     return (
       <section className={`glass card ${className ?? ""}`}>
         {(title || actions) && (
-          <div className="row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
+          <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
             {title ? <h2 style={{ margin: 0 }}>{title}</h2> : <span />}
             {actions}
           </div>

@@ -6,11 +6,16 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./admin/App.js";
+import { ErrorBoundary } from "./admin/components/ErrorBoundary.js";
 import "uno.css";
 import "./admin/styles/glass.css";
 
+// ErrorBoundary 包住 App：渲染崩溃显示错误卡+重新加载，不整页黑屏。
+// index.html 的首屏占位在 #root 内，React 首次渲染会整体替换它，不残留。
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>,
 );

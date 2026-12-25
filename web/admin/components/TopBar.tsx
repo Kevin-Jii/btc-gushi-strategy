@@ -59,16 +59,34 @@ export class TopBar extends Component<TopBarProps> {
           symbol={state.symbol} instruments={state.instruments} switching={switching} api={api}
           onSymbolChange={onSymbolChange}
         />
-        <div>
-          <span className="price">{FormatService.price(state.market.latestPrice)}</span>
-          <span className="muted small"> {state.account.quoteAsset}</span>
-          <span className={change >= 0 ? "up" : "down"}> {change >= 0 ? "▲" : "▼"} {FormatService.percent(change)}</span>
+        {/* 标的行情条：最新价大字 + 涨跌/高/低/量灰标签上数值下（OKX 式横排）；
+            只用现有数据（当前 K 线口径），不编造资金费率等无数据字段。 */}
+        <div className="ticker">
+          <div className="ticker-item">
+            <span className="t-price">{FormatService.price(state.market.latestPrice)}</span>
+            <span className="t-label">{state.account.quoteAsset}</span>
+          </div>
+          <div className="ticker-item">
+            <span className="t-label">涨跌（当前K线）</span>
+            <span className={`t-value ${change >= 0 ? "up" : "down"}`}>{change >= 0 ? "▲" : "▼"} {FormatService.percent(change)}</span>
+          </div>
+          {candle && (
+            <>
+              <div className="ticker-item topbar-ohlc">
+                <span className="t-label">最高</span>
+                <span className="t-value">{FormatService.price(candle.high)}</span>
+              </div>
+              <div className="ticker-item topbar-ohlc">
+                <span className="t-label">最低</span>
+                <span className="t-value">{FormatService.price(candle.low)}</span>
+              </div>
+              <div className="ticker-item topbar-ohlc">
+                <span className="t-label">成交量</span>
+                <span className="t-value">{FormatService.amount(candle.volume)}</span>
+              </div>
+            </>
+          )}
         </div>
-        {candle && (
-          <span className="muted small topbar-ohlc">
-            高 {FormatService.price(candle.high)} · 低 {FormatService.price(candle.low)} · 量 {FormatService.amount(candle.volume)}
-          </span>
-        )}
         <span className="muted small topbar-conn" style={{ marginLeft: "auto" }} title={connection.error ?? undefined}>
           <span className={`dot ${connection.startupStatus === "ready" && socketStatus === "connected" ? "on" : "off"}`} />
           {serviceLabel}
@@ -79,7 +97,7 @@ export class TopBar extends Component<TopBarProps> {
         <span className="muted small topbar-updated">
           更新 {FormatService.time(state.updatedAt)}
         </span>
-        <button className="btn" onClick={onThemeToggle} aria-label="切换深浅主题" style={{ padding: "8px 12px" }}>
+        <button className="btn" onClick={onThemeToggle} aria-label="切换深浅主题" style={{ padding: "5px 9px" }}>
           {theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
         </button>
       </header>

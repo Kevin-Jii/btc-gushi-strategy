@@ -1,338 +1,700 @@
 /**
- * MarketChart —— 专业 K 线图表组件（lightweight-charts v5）。
- * 职责：大图展示蜡烛 + 成交量副图 + MA20/MA60/MA120 均线（与葛氏策略口径一致），
- * 十字光标 OHLC/涨跌幅/均线读数、最新价线、支撑/阻力虚线、千分位价格与本地时区时间。
- * 数据来自 DashboardState.market.recentCandles（/api/state 快照 + /ws 增量），
- * 组件只做展示、不请求接口；周期/标的切换在页面层完成，图表随状态推送更新。
- * 协作：被 pages/OverviewPage 引用，占总览页主要面积。
- *
- * 为什么用 class 生命周期管理图表：lightweight-charts 是命令式 API，
- * 图表实例必须在挂载时创建、卸载时销毁、数据变化时 setData，
- * class 的 componentDidMount/DidUpdate/WillUnmount 正好一一对应。
+ * MarketChart —— 专业 K 线图表（lightweight-charts v5，TradingView 开源库）。
+ * 职责：蜡烛 + 成交量独立 pane + 指标开关（MA/EMA/MACD/KDJ/RSI/VOL）+
+ * 画线（水平线/趋势线，overlay canvas，localStorage 按币种+周期持久化）+
+ * 策略订单标记 + 十字读数 + 最新价/支撑阻力线 + 全屏。
+ * 数据来自 DashboardState（/api/state + /ws），只展示不请求；指标前端纯计算。
+ * 防无限更新三道闸：读数 setState 不触发 setData、同值守卫+rAF 节流、数据指纹守卫。
  */
 import { Component, createRef } from "react";
 import type { ReactElement } from "react";
 import {
-  CandlestickSeries,
-  ColorType,
-  CrosshairMode,
-  HistogramSeries,
-  LineSeries,
-  LineStyle,
-  createChart,
+  CandlestickSeries, ColorType, CrosshairMode, HistogramSeries, LineSeries, LineStyle,
+  createChart, createSeriesMarkers,
 } from "lightweight-charts";
 import type {
-  IChartApi,
-  IPriceLine,
-  ISeriesApi,
-  MouseEventParams,
-  UTCTimestamp,
+  AutoscaleInfoProvider, IChartApi, IPriceLine, ISeriesApi, ISeriesMarkersPluginApi, MouseEventParams,
+  SeriesMarker, Time, UTCTimestamp,
 } from "lightweight-charts";
 import type { DashboardState } from "../../../src/dashboard/dashboard-types.js";
 import { FormatService } from "../services/FormatService.js";
+import { IndicatorService } from "../services/IndicatorService.js";
+import { ChartToolbar } from "./ChartToolbar.js";
+import type { IndicatorToggles } from "./ChartToolbar.js";
+import { ChartDrawingStore } from "./ChartDrawing.js";
+import { ChartDrawingLayer, DRAW_COLOR } from "./ChartDrawingLayer.js";
+import type { ChartDrawingItem, DrawingTool } from "./ChartDrawing.js";
 
 interface MarketChartProps {
   state: DashboardState;
   theme: "light" | "dark";
 }
 
-/** 十字光标读数：悬停哪根 K 线就显示哪根，未悬停时显示最新一根。 */
 interface ChartReadout {
-  time: number;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
-  ma20: number | null;
-  ma60: number | null;
-  ma120: number | null;
+  time: number; open: number; high: number; low: number; close: number; volume: number;
+  ma20: number | null; ma60: number | null; ma120: number | null;
+  ema20: number | null; macd: number | null; kdjK: number | null; rsi: number | null;
 }
 
 interface MarketChartState {
   readout: ChartReadout | null;
+  toggles: IndicatorToggles;
+  tool: DrawingTool;
+  drawings: ChartDrawingItem[];
+  selectedId: string | null;
 }
 
-/** 均线配色：与毛玻璃主题协调，MA20 蓝 / MA60 橙 / MA120 紫，图例与线条同色。 */
-// 均线/涨跌色：深浅共用一档降饱和色，深色下不荧光、浅色下可读
-const MA_COLORS = { ma20: "#4d9fff", ma60: "#e0a458", ma120: "#b18ce0" } as const;
-const UP_COLOR = "#4cc38a";
-const DOWN_COLOR = "#f26d6d";
+const MA_COLORS = { ma20: "#4d8dff", ma60: "#e0a458", ma120: "#b18ce0" } as const;
+const EMA_COLOR = "#0891b2"; // 青蓝，与涨绿拉开色相，避免和上涨混淆
+const MACD_COLORS = { dif: "#4d8dff", dea: "#e0a458" } as const;
+const KDJ_COLORS = { k: "#4d8dff", d: "#e0a458", j: "#b18ce0" } as const;
+const RSI_COLOR = "#7c5cd6"; // 紫色，与涨跌红绿都不撞
+/**
+ * 涨跌配色按主题分开：浅色底上 OKX 原色偏淡、细蜡烛容易发灰，
+ * 浅色用更深更饱和的绿/红；深色底用更亮一档保证对比。
+ * 成交量/MACD 柱用同色高不透明度（旧版 0.5 透明在白底上冲成灰粉/灰绿）。
+ */
+const UP_DOWN = {
+  light: { up: "#049e6a", down: "#e02b4a", upBar: "rgba(4,158,106,0.85)", downBar: "rgba(224,43,74,0.85)" },
+  dark: { up: "#34c98e", down: "#ff5468", upBar: "rgba(52,201,142,0.8)", downBar: "rgba(255,84,104,0.8)" },
+} as const;
+const TOGGLE_STORAGE_KEY = "chart-indicators";
+
+type LineApi = ISeriesApi<"Line">;
+type HistApi = ISeriesApi<"Histogram">;
 
 export class MarketChart extends Component<MarketChartProps, MarketChartState> {
+  private readonly wrapRef = createRef<HTMLDivElement>();
   private readonly containerRef = createRef<HTMLDivElement>();
+  private readonly overlayRef = createRef<HTMLCanvasElement>();
   private chart: IChartApi | null = null;
   private candleSeries: ISeriesApi<"Candlestick"> | null = null;
-  private volumeSeries: ISeriesApi<"Histogram"> | null = null;
-  private maSeries: Record<"ma20" | "ma60" | "ma120", ISeriesApi<"Line"> | null> = {
-    ma20: null, ma60: null, ma120: null,
-  };
+  private markers: ISeriesMarkersPluginApi<Time> | null = null;
+  private volumeSeries: HistApi | null = null;
+  private maSeries: Record<"ma20" | "ma60" | "ma120", LineApi | null> = { ma20: null, ma60: null, ma120: null };
+  private emaSeries: LineApi | null = null;
+  private macdSeries: { dif: LineApi | null; dea: LineApi | null; hist: HistApi | null } = { dif: null, dea: null, hist: null };
+  private kdjSeries: Record<"k" | "d" | "j", LineApi | null> = { k: null, d: null, j: null };
+  private rsiSeries: LineApi | null = null;
   private resizeObserver: ResizeObserver | null = null;
-  /** 最新价线与支撑/阻力线：价格变化时先移除旧线再画新线，避免残线堆叠。 */
   private lastPriceLine: IPriceLine | null = null;
   private supportLine: IPriceLine | null = null;
   private resistanceLine: IPriceLine | null = null;
-  /** 上次已绘制的 K 线数量与首根时间，用于判断是否需要 fitContent（切换标的/周期才重置缩放）。 */
   private lastFittedCount = 0;
   private lastFittedFirstTime = 0;
-  /** 当前全部 K 线与均线缓存，供十字光标回调按时间查读数。 */
+  private lastFingerprint = "";
+  private lastPriceDigits = -1;
   private candlesCache: DashboardState["market"]["recentCandles"] = [];
-  private maCache: Record<"ma20" | "ma60" | "ma120", Array<number | null>> = {
-    ma20: [], ma60: [], ma120: [],
+  private indicatorCache: {
+    ma20: Array<number | null>; ma60: Array<number | null>; ma120: Array<number | null>;
+    ema20: Array<number | null>; macdDif: Array<number | null>;
+    kdjK: Array<number | null>; rsi: Array<number | null>;
+  } = { ma20: [], ma60: [], ma120: [], ema20: [], macdDif: [], kdjK: [], rsi: [] };
+  private hovering = false;
+  private readoutRaf = 0;
+  private pendingReadout: ChartReadout | null = null;
+  /** 画线 overlay 渲染层（草稿状态在层内）。 */
+  private readonly drawingLayer = new ChartDrawingLayer({
+    chart: () => this.chart,
+    series: () => this.candleSeries,
+    canvas: () => this.overlayRef.current,
+    container: () => this.containerRef.current,
+  });
+  private drawingKey = "";
+
+  public state: MarketChartState = {
+    readout: null,
+    toggles: MarketChart.loadToggles(),
+    tool: "none",
+    drawings: [],
+    selectedId: null,
   };
 
-  public state: MarketChartState = { readout: null };
-  /** 是否正悬停十字光标：悬停时读数锁定悬停根，未悬停时读数跟随最新价跳动。 */
-  private hovering = false;
+  private static loadToggles(): IndicatorToggles {
+    const fallback: IndicatorToggles = { ma: true, ema: false, macd: false, kdj: false, rsi: false, vol: true };
+    try {
+      const raw = localStorage.getItem(TOGGLE_STORAGE_KEY);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw) as Partial<IndicatorToggles>;
+      // 本地存储可能被旧版本/手动改坏：只接受布尔值，其余回落默认，防开关状态异常崩图。
+      const clean = { ...fallback };
+      (Object.keys(fallback) as Array<keyof IndicatorToggles>).forEach((key) => {
+        if (typeof parsed?.[key] === "boolean") clean[key] = parsed[key] as boolean;
+      });
+      return clean;
+    } catch {
+      return fallback;
+    }
+  }
 
   public componentDidMount(): void {
     const container = this.containerRef.current;
     if (!container) return;
     const dark = this.props.theme === "dark";
     this.chart = createChart(container, {
-      autoSize: false,
+      // autoSize 让库内部 ResizeObserver 实时跟随容器尺寸：手动 width +
+      // 外部 RO 在布局未稳定时测宽会与卡片脱节，canvas 超出卡片导致
+      // 右价格轴/底部时间轴标签被截断（2026-12-26 截图）。width/height
+      // 只作 RO 不可用时的兜底。
+      autoSize: true,
       width: container.clientWidth,
       height: container.clientHeight || 600,
       layout: {
         background: { type: ColorType.Solid, color: "rgba(0,0,0,0)" },
-        textColor: dark ? "rgba(235,235,245,0.72)" : "#6e6e73",
+        textColor: dark ? "#a6a6a6" : "#5c6270",
         fontFamily: "-apple-system, 'SF Pro Text', 'PingFang SC', sans-serif",
         fontSize: 12,
+        panes: { separatorColor: dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.08)", separatorHoverColor: dark ? "rgba(255,255,255,0.18)" : "rgba(0,0,0,0.16)" },
       },
       grid: {
-        vertLines: { color: dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.045)" },
-        horzLines: { color: dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.045)" },
+        vertLines: { color: dark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.045)" },
+        horzLines: { color: dark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.045)" },
       },
-      // 十字光标吸附到 K 线收盘价，读数更稳；标签底色跟随主题。
       crosshair: {
         mode: CrosshairMode.Magnet,
-        vertLine: { color: dark ? "rgba(255,255,255,0.28)" : "rgba(0,0,0,0.3)", labelBackgroundColor: dark ? "#3a3f52" : "#636366" },
-        horzLine: { color: dark ? "rgba(255,255,255,0.28)" : "rgba(0,0,0,0.3)", labelBackgroundColor: dark ? "#3a3f52" : "#636366" },
+        vertLine: { color: dark ? "rgba(255,255,255,0.28)" : "rgba(0,0,0,0.3)", labelBackgroundColor: dark ? "#1a1a1c" : "#5c6270" },
+        horzLine: { color: dark ? "rgba(255,255,255,0.28)" : "rgba(0,0,0,0.3)", labelBackgroundColor: dark ? "#1a1a1c" : "#5c6270" },
       },
-      // 价格千分位 + 两位小数；时间按本地时区显示（图表库默认 UTC，必须显式转换）。
       localization: {
         locale: "zh-CN",
         priceFormatter: (price: number) => FormatService.price(price),
         timeFormatter: (time: UTCTimestamp) => MarketChart.formatLocalTime(Number(time) * 1000),
       },
       timeScale: {
-        timeVisible: true,
-        secondsVisible: false,
-        borderVisible: false,
-        rightOffset: 6,
-        tickMarkFormatter: (time: UTCTimestamp) => MarketChart.formatTick(Number(time) * 1000),
+        timeVisible: true, secondsVisible: false, borderVisible: false, rightOffset: 10,
+        tickMarkFormatter: (time: UTCTimestamp) => this.formatTick(Number(time) * 1000),
       },
+      // 右价格轴留足宽度且整字显示：minimumWidth 保证「阻力/最新/支撑 +
+      // 价格」标签有完整空间，entireTextOnly 禁止库把标签截成半截。
       rightPriceScale: {
-        borderVisible: false,
-        // 顶部留白给均线图例，底部留给成交量副图，避免蜡烛与量柱重叠。
-        scaleMargins: { top: 0.08, bottom: 0.22 },
+        borderVisible: false, scaleMargins: { top: 0.08, bottom: 0.06 },
+        minimumWidth: 84, entireTextOnly: true,
       },
       handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true },
       handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true },
     });
+    const palette = UP_DOWN[this.props.theme];
     this.candleSeries = this.chart.addSeries(CandlestickSeries, {
-      upColor: UP_COLOR, downColor: DOWN_COLOR,
-      wickUpColor: UP_COLOR, wickDownColor: DOWN_COLOR, borderVisible: false,
-      // 最新价标签常显在右侧价格轴，配合下方最新价虚线。
-      lastValueVisible: true,
-      priceLineVisible: false,
+      // 实体/边框/影线同色且边框可见：K 线再细也能一眼分涨跌
+      upColor: palette.up, downColor: palette.down,
+      borderUpColor: palette.up, borderDownColor: palette.down,
+      wickUpColor: palette.up, wickDownColor: palette.down,
+      borderVisible: true, lastValueVisible: true, priceLineVisible: false,
     });
-    // 成交量副图：独立价格轴叠加在底部 18% 区域，涨绿跌红半透明，不抢蜡烛视觉。
-    this.volumeSeries = this.chart.addSeries(HistogramSeries, {
-      priceFormat: { type: "volume" },
-      priceScaleId: "volume",
-      lastValueVisible: false,
-      priceLineVisible: false,
-    });
-    this.chart.priceScale("volume").applyOptions({
-      scaleMargins: { top: 0.82, bottom: 0 },
-      visible: false,
-    });
-    (Object.keys(MA_COLORS) as Array<keyof typeof MA_COLORS>).forEach((key) => {
-      this.maSeries[key] = this.chart!.addSeries(LineSeries, {
-        color: MA_COLORS[key],
-        lineWidth: key === "ma20" ? 1 : 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        crosshairMarkerVisible: false,
-      });
-    });
+    this.markers = createSeriesMarkers(this.candleSeries, []);
     this.chart.subscribeCrosshairMove(this.handleCrosshairMove);
-    // 容器尺寸变化（侧栏折叠、窗口缩放）时同步图表宽高，否则图表会溢出或留白。
+    this.chart.subscribeClick(this.handleChartClick);
+    this.chart.timeScale().subscribeVisibleLogicalRangeChange(this.redrawOverlay);
+    let lastW = 0;
+    let lastH = 0;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.chart && container.clientWidth > 0 && container.clientHeight > 0) {
-        this.chart.applyOptions({ width: container.clientWidth, height: container.clientHeight });
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      // 图表尺寸由 autoSize 跟随容器，这里只在尺寸真变时重绘画线 overlay；
+      // 不再手动 applyOptions({width,height})，避免与 autoSize 互相打架
+      // 把 canvas 撑出卡片截断轴标签。同尺寸跳过防回环抖动。
+      if (this.chart && w > 0 && h > 0 && (w !== lastW || h !== lastH)) {
+        lastW = w;
+        lastH = h;
+        requestAnimationFrame(() => this.redrawOverlay());
       }
     });
     this.resizeObserver.observe(container);
-    this.updateData();
+    document.addEventListener("keydown", this.handleKeyDown);
+    document.addEventListener("fullscreenchange", this.handleFullscreenChange);
+    // 子系统逐个降级：画线/指标任一出问题只丢该功能，核心 K 线图照常挂载，
+    // 不让 ErrorBoundary 把整个总览页换成错误页（新崩溃缺首行时的防御口径）。
+    try { this.syncDrawingsFromStorage(); } catch (err) { console.error("[MarketChart] 画线恢复失败，已降级为空", err); }
+    try { this.syncIndicatorSeries(); } catch (err) { console.error("[MarketChart] 指标初始化失败，已降级", err); }
+    try { this.updateData(true); } catch (err) { console.error("[MarketChart] 首次数据同步失败", err); }
   }
 
-  public componentDidUpdate(prevProps: MarketChartProps): void {
+  public componentDidUpdate(prevProps: MarketChartProps, prevState: MarketChartState): void {
     if (prevProps.theme !== this.props.theme && this.chart) {
       const dark = this.props.theme === "dark";
       this.chart.applyOptions({
-        layout: { background: { type: ColorType.Solid, color: "rgba(0,0,0,0)" }, textColor: dark ? "rgba(235,235,245,0.72)" : "#6e6e73" },
+        layout: { background: { type: ColorType.Solid, color: "rgba(0,0,0,0)" }, textColor: dark ? "#a6a6a6" : "#5c6270" },
         grid: {
-          vertLines: { color: dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.045)" },
-          horzLines: { color: dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.045)" },
+          vertLines: { color: dark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.045)" },
+          horzLines: { color: dark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.045)" },
         },
       });
+      // 主题切换同步涨跌配色：蜡烛实体/边框/影线换色，量柱与价格线重刷
+      const palette = UP_DOWN[this.props.theme];
+      this.candleSeries?.applyOptions({
+        upColor: palette.up, downColor: palette.down,
+        borderUpColor: palette.up, borderDownColor: palette.down,
+        wickUpColor: palette.up, wickDownColor: palette.down,
+      });
+      try { this.updateData(true); } catch (err) { console.error("[MarketChart] 主题切换重刷失败", err); }
+      this.redrawOverlay();
     }
-    this.updateData();
+    // 指标开关变化：增删 series 后强制重绘数据（指纹守卫会拦普通推送，这里显式放行）。
+    if (prevState.toggles !== this.state.toggles) {
+      try { this.syncIndicatorSeries(); this.updateData(true); }
+      catch (err) { console.error("[MarketChart] 指标切换失败，已保留原图", err); }
+    }
+    if (prevState.drawings !== this.state.drawings || prevState.selectedId !== this.state.selectedId) {
+      this.redrawOverlay();
+    }
+    // 闸一：只有外部状态快照变化才同步数据，内部读数 setState 不触发 setData。
+    if (prevProps.state !== this.props.state) {
+      try { this.syncDrawingsFromStorage(); } catch (err) { console.error("[MarketChart] 画线恢复失败", err); }
+      try { this.updateData(false); } catch (err) { console.error("[MarketChart] 数据同步失败，已保留上一帧", err); }
+    }
   }
 
   public componentWillUnmount(): void {
+    document.removeEventListener("keydown", this.handleKeyDown);
+    document.removeEventListener("fullscreenchange", this.handleFullscreenChange);
+    if (this.readoutRaf) cancelAnimationFrame(this.readoutRaf);
     this.resizeObserver?.disconnect();
     this.chart?.unsubscribeCrosshairMove(this.handleCrosshairMove);
+    this.chart?.unsubscribeClick(this.handleChartClick);
+    this.chart?.timeScale().unsubscribeVisibleLogicalRangeChange(this.redrawOverlay);
     this.chart?.remove();
     this.chart = null;
   }
 
-  /**
-   * 十字光标移动回调：按悬停时间查 K 线与均线，更新顶部读数条；
-   * 鼠标离开图表时回落到最新一根，保证读数条永远有值。
-   */
-  private handleCrosshairMove = (param: MouseEventParams): void => {
-    if (!param.time || this.candlesCache.length === 0) {
-      this.hovering = false;
-      this.setReadoutToLatest();
-      return;
-    }
-    this.hovering = true;
-    const targetMs = Number(param.time) * 1000;
-    const index = this.candlesCache.findIndex((c) => Math.floor(c.timestamp / 1000) * 1000 === targetMs);
-    if (index < 0) return;
-    this.setState({ readout: this.buildReadout(index) });
-  };
+  // ---------- 指标 series 增删 ----------
 
-  /** 把状态里的 K 线同步到图表（蜡烛/量/三均线/价线），实时推送不重置用户缩放。 */
-  private updateData(): void {
-    if (!this.candleSeries || !this.volumeSeries || !this.chart) return;
+  /** 按开关增删指标 series；副图 pane 固定槽位：1=VOL 2=MACD 3=KDJ 4=RSI。 */
+  private syncIndicatorSeries(): void {
+    if (!this.chart) return;
+    const t = this.state.toggles;
+    // 固定槽位前先把 pane 补齐并保活：库默认会在 series 删空时自动移除空 pane，
+    // 槽位随之错位，后续指标会串进别人的 pane。addPane(true) 保留空 pane，
+    // applyPaneStretch 再把空 pane 压到近零高度。
+    const ensurePane = (slot: number): void => {
+      while (this.chart!.panes().length <= slot) this.chart!.addPane(true);
+    };
+    const line = (color: string, pane = 0): LineApi => this.chart!.addSeries(LineSeries, {
+      color, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
+    }, pane);
+    const drop = <T extends LineApi | HistApi>(s: T | null): null => {
+      if (s) this.chart!.removeSeries(s);
+      return null;
+    };
+    if (t.vol && !this.volumeSeries) {
+      this.volumeSeries = this.chart.addSeries(HistogramSeries, {
+        priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false,
+        // 量柱轴下限钳到 0：成交量不可能为负，不显示负刻度。
+        autoscaleInfoProvider: ((original) => {
+          const info = original();
+          if (!info?.priceRange) return info;
+          return { ...info, priceRange: { minValue: 0, maxValue: info.priceRange.maxValue } };
+        }) as AutoscaleInfoProvider,
+      }, (ensurePane(1), 1));
+      // 量柱在独立 pane，价格轴经系列自身取并隐藏——chart.priceScale(id) 只查
+      // 主 pane，传自定义 id 会抛 incorrect ID 导致图表挂载崩溃。
+      this.volumeSeries.priceScale().applyOptions({ visible: false });
+    } else if (!t.vol) this.volumeSeries = drop(this.volumeSeries);
+    (Object.keys(MA_COLORS) as Array<keyof typeof MA_COLORS>).forEach((key) => {
+      if (t.ma && !this.maSeries[key]) this.maSeries[key] = line(MA_COLORS[key]);
+      else if (!t.ma) this.maSeries[key] = drop(this.maSeries[key]);
+    });
+    if (t.ema && !this.emaSeries) this.emaSeries = line(EMA_COLOR);
+    else if (!t.ema) this.emaSeries = drop(this.emaSeries);
+    if (t.macd && !this.macdSeries.dif) {
+      ensurePane(2);
+      this.macdSeries.hist = this.chart.addSeries(HistogramSeries, {
+        priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+        lastValueVisible: false, priceLineVisible: false,
+      }, 2);
+      this.macdSeries.dif = line(MACD_COLORS.dif, 2);
+      this.macdSeries.dea = line(MACD_COLORS.dea, 2);
+    } else if (!t.macd) {
+      this.macdSeries.dif = drop(this.macdSeries.dif);
+      this.macdSeries.dea = drop(this.macdSeries.dea);
+      this.macdSeries.hist = drop(this.macdSeries.hist);
+    }
+    if (t.kdj) ensurePane(3);
+    (Object.keys(KDJ_COLORS) as Array<keyof typeof KDJ_COLORS>).forEach((key) => {
+      if (t.kdj && !this.kdjSeries[key]) this.kdjSeries[key] = line(KDJ_COLORS[key], 3);
+      else if (!t.kdj) this.kdjSeries[key] = drop(this.kdjSeries[key]);
+    });
+    if (t.rsi && !this.rsiSeries) { ensurePane(4); this.rsiSeries = line(RSI_COLOR, 4); }
+    else if (!t.rsi) this.rsiSeries = drop(this.rsiSeries);
+    this.applyPaneStretch();
+  }
+
+  /** 主图占大头，副图各约 14%；空 pane 压到最小不占位。 */
+  private applyPaneStretch(): void {
+    if (!this.chart) return;
+    const panes = this.chart.panes();
+    panes.forEach((pane, index) => {
+      // 空 pane（指标已关闭）压到近零，不留空白副图。
+      const empty = index > 0 && pane.getSeries().length === 0;
+      pane.setStretchFactor(index === 0 ? 4 : empty ? 0.001 : 1);
+    });
+  }
+
+  // ---------- 数据同步 ----------
+
+  private updateData(force: boolean): void {
+    if (!this.candleSeries || !this.chart) return;
     const candles = this.dedupedCandles();
     if (candles.length === 0) return;
+    // 闸三：指纹未变跳过整图 setData，账户/活动推送不重绘。
+    const fingerprint = this.fingerprint(candles);
+    if (!force && fingerprint === this.lastFingerprint) return;
+    this.lastFingerprint = fingerprint;
     this.candlesCache = candles;
     const closes = candles.map((c) => c.close);
-    this.maCache = {
-      ma20: this.movingAverage(closes, 20),
-      ma60: this.movingAverage(closes, 60),
-      ma120: this.movingAverage(closes, 120),
+    const macd = IndicatorService.macd(closes);
+    const kdj = IndicatorService.kdj(candles);
+    const rsi = IndicatorService.rsi(closes);
+    this.indicatorCache = {
+      ma20: IndicatorService.sma(closes, 20),
+      ma60: IndicatorService.sma(closes, 60),
+      ma120: IndicatorService.sma(closes, 120),
+      ema20: IndicatorService.ema(closes, 20),
+      macdDif: macd.dif,
+      kdjK: kdj.k,
+      rsi,
     };
-    const toTime = (timestamp: number): UTCTimestamp => Math.floor(timestamp / 1000) as UTCTimestamp;
+    const toTime = (ts: number): UTCTimestamp => Math.floor(ts / 1000) as UTCTimestamp;
+    // 非有限值（NaN/Infinity）喂给 setData 会触发库断言整图崩，统一在此过滤。
+    const lineData = (values: Array<number | null>) =>
+      values.flatMap((v, i) => (v === null || !Number.isFinite(v) ? [] : [{ time: toTime(candles[i]!.timestamp), value: v }]));
+    this.applyPriceFormat(candles[candles.length - 1]!.close);
     this.candleSeries.setData(candles.map((c) => ({
       time: toTime(c.timestamp), open: c.open, high: c.high, low: c.low, close: c.close,
     })));
-    this.volumeSeries.setData(candles.map((c) => ({
-      time: toTime(c.timestamp),
-      value: c.volume,
-      color: c.close >= c.open ? "rgba(76,195,138,0.42)" : "rgba(242,109,109,0.42)",
+    this.volumeSeries?.setData(candles.map((c) => ({
+      time: toTime(c.timestamp), value: c.volume,
+      color: c.close >= c.open ? UP_DOWN[this.props.theme].upBar : UP_DOWN[this.props.theme].downBar, // 量柱与当根 K 线同色
     })));
-    (Object.keys(MA_COLORS) as Array<keyof typeof MA_COLORS>).forEach((key) => {
-      this.maSeries[key]?.setData(this.maCache[key]
-        .flatMap((value, index) => (value === null ? [] : [{ time: toTime(candles[index]!.timestamp), value }])));
-    });
-    this.updatePriceLines(candles[candles.length - 1]!.close);
-    // 切换标的/周期（数量或首根时间大变）才 fitContent，实时同根更新保持缩放。
+    this.maSeries.ma20?.setData(lineData(this.indicatorCache.ma20));
+    this.maSeries.ma60?.setData(lineData(this.indicatorCache.ma60));
+    this.maSeries.ma120?.setData(lineData(this.indicatorCache.ma120));
+    this.emaSeries?.setData(lineData(this.indicatorCache.ema20));
+    this.macdSeries.dif?.setData(lineData(macd.dif));
+    this.macdSeries.dea?.setData(lineData(macd.dea));
+    this.macdSeries.hist?.setData(macd.hist.flatMap((v, i) => (v === null || !Number.isFinite(v) ? [] : [{
+      time: toTime(candles[i]!.timestamp), value: v,
+      color: v >= 0 ? UP_DOWN[this.props.theme].upBar : UP_DOWN[this.props.theme].downBar,
+    }])));
+    this.kdjSeries.k?.setData(lineData(kdj.k));
+    this.kdjSeries.d?.setData(lineData(kdj.d));
+    this.kdjSeries.j?.setData(lineData(kdj.j));
+    this.rsiSeries?.setData(lineData(rsi));
+    try { this.updatePriceLines(candles[candles.length - 1]!.close); }
+    catch (err) { console.error("[MarketChart] 价格线更新失败，已跳过", err); }
+    try { this.updateMarkers(candles); }
+    catch (err) { console.error("[MarketChart] 订单标记更新失败，已跳过", err); }
     const firstTime = candles[0]!.timestamp;
     if (Math.abs(candles.length - this.lastFittedCount) > 5 || firstTime !== this.lastFittedFirstTime) {
       this.chart.timeScale().fitContent();
+      // fitContent 把首根 K 线贴到左边缘，首个时间刻度以该点居中绘制，
+      // 左半截会被 canvas 切掉（如「03-02」只剩「3-02」）。逻辑范围
+      // 向左扩 4 根留白，首尾刻度完整显示；右侧已有 rightOffset。
+      const range = this.chart.timeScale().getVisibleLogicalRange();
+      if (range) {
+        this.chart.timeScale().setVisibleLogicalRange({ from: range.from - 4, to: range.to });
+      }
       this.lastFittedCount = candles.length;
       this.lastFittedFirstTime = firstTime;
     }
-    if (!this.hovering) this.setReadoutToLatest();
+    this.applyPaneStretch();
+    if (!this.hovering) this.scheduleReadout(this.buildReadout(candles.length - 1));
+    this.redrawOverlay();
   }
 
-  /** 最新价虚线 + 策略支撑/阻力虚线；每次更新先移除旧线，防止价线残留堆叠。 */
+  private fingerprint(candles: DashboardState["market"]["recentCandles"]): string {
+    const last = candles[candles.length - 1]!;
+    let hash = 0;
+    for (const c of candles) hash = (hash * 31 + Math.round(c.close * 1e6)) | 0;
+    const s = this.props.state;
+    return [
+      candles.length, candles[0]!.timestamp, last.timestamp, last.open, last.high, last.low,
+      last.close, last.volume, hash, s.strategy.support, s.strategy.resistance, s.orders.length,
+      s.orders[0]?.id ?? 0,
+    ].join("|");
+  }
+
+  /** 小币种精度：按价格量级定小数位与 minMove，轴标签不显示 0.00；大价格轴用紧凑 K 格式防截断。 */
+  private applyPriceFormat(price: number): void {
+    if (!this.candleSeries || price <= 0) return;
+    const digits = price >= 10 ? 2 : price >= 1 ? 4 : Math.min(10, Math.max(4, -Math.floor(Math.log10(price)) + 3));
+    if (digits === this.lastPriceDigits) return;
+    this.lastPriceDigits = digits;
+    this.candleSeries.applyOptions({
+      priceFormat: {
+        type: "custom",
+        minMove: 10 ** -digits,
+        formatter: (p: number) => (Math.abs(p) >= 10000 ? `${(p / 1000).toFixed(1)}K` : FormatService.price(p)),
+      },
+    });
+  }
+
   private updatePriceLines(latestClose: number): void {
     if (!this.candleSeries) return;
     if (this.lastPriceLine) this.candleSeries.removePriceLine(this.lastPriceLine);
+    const open = this.candlesCache[this.candlesCache.length - 1]?.open ?? latestClose;
     this.lastPriceLine = this.candleSeries.createPriceLine({
-      price: latestClose,
-      color: latestClose >= (this.candlesCache[this.candlesCache.length - 1]?.open ?? latestClose) ? UP_COLOR : DOWN_COLOR,
-      lineWidth: 1,
-      lineStyle: LineStyle.Dashed,
-      axisLabelVisible: true,
-      title: "最新",
+      price: latestClose, color: latestClose >= open ? UP_DOWN[this.props.theme].up : UP_DOWN[this.props.theme].down,
+      lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: "最新",
     });
     const { support, resistance } = this.props.state.strategy;
     if (this.supportLine) { this.candleSeries.removePriceLine(this.supportLine); this.supportLine = null; }
     if (this.resistanceLine) { this.candleSeries.removePriceLine(this.resistanceLine); this.resistanceLine = null; }
     if (support !== null) {
       this.supportLine = this.candleSeries.createPriceLine({
-        price: support, color: "#4cc38a", lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: "支撑",
+        price: support, color: UP_DOWN[this.props.theme].up, lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: "支撑",
       });
     }
     if (resistance !== null) {
       this.resistanceLine = this.candleSeries.createPriceLine({
-        price: resistance, color: "#f26d6d", lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: "阻力",
+        price: resistance, color: UP_DOWN[this.props.theme].down, lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: "阻力",
       });
     }
   }
 
-  private setReadoutToLatest(): void {
-    if (this.candlesCache.length === 0) return;
-    const readout = this.buildReadout(this.candlesCache.length - 1);
-    if (this.state.readout?.time !== readout.time || this.state.readout?.close !== readout.close) {
-      this.setState({ readout });
+  /** 策略订单标记：只用状态里真实订单（当前币种、落在 K 线范围内），无数据不打标。 */
+  private updateMarkers(candles: DashboardState["market"]["recentCandles"]): void {
+    if (!this.markers) return;
+    const first = candles[0]!.timestamp;
+    const last = candles[candles.length - 1]!.timestamp;
+    const symbol = this.props.state.symbol;
+    const markers: SeriesMarker<UTCTimestamp>[] = [];
+    for (const order of this.props.state.orders) {
+      const orderSymbol = (order as { symbol?: string }).symbol;
+      if (orderSymbol && orderSymbol !== symbol) continue;
+      if (!Number.isFinite(order.timestamp) || order.timestamp < first || order.timestamp > last + 1) continue;
+      // 对齐到不晚于订单时间的那根 K 线，标记落在真实蜡烛上。
+      let candleTime = first;
+      for (const c of candles) {
+        if (c.timestamp <= order.timestamp) candleTime = c.timestamp; else break;
+      }
+      const buy = order.side === "BUY";
+      markers.push({
+        time: Math.floor(candleTime / 1000) as UTCTimestamp,
+        position: buy ? "belowBar" : "aboveBar",
+        shape: buy ? "arrowUp" : "arrowDown",
+        color: buy ? UP_DOWN[this.props.theme].up : UP_DOWN[this.props.theme].down,
+        text: buy ? "买入" : "卖出",
+      });
     }
+    markers.sort((a, b) => Number(a.time) - Number(b.time));
+    this.markers.setMarkers(markers);
+  }
+
+  // ---------- 十字读数（闸二：同值守卫 + rAF 节流） ----------
+
+  private handleCrosshairMove = (param: MouseEventParams): void => {
+    if (!param.time || this.candlesCache.length === 0) {
+      this.hovering = false;
+      if (this.candlesCache.length > 0) this.scheduleReadout(this.buildReadout(this.candlesCache.length - 1));
+      return;
+    }
+    this.hovering = true;
+    const targetMs = Number(param.time) * 1000;
+    const index = this.candlesCache.findIndex((c) => Math.floor(c.timestamp / 1000) * 1000 === targetMs);
+    if (index >= 0) this.scheduleReadout(this.buildReadout(index));
+  };
+
+  private scheduleReadout(readout: ChartReadout): void {
+    this.pendingReadout = readout;
+    if (this.readoutRaf) return;
+    this.readoutRaf = requestAnimationFrame(() => {
+      this.readoutRaf = 0;
+      const next = this.pendingReadout;
+      this.pendingReadout = null;
+      if (!next) return;
+      const cur = this.state.readout;
+      const same = cur !== null && (Object.keys(next) as Array<keyof ChartReadout>)
+        .every((key) => cur[key] === next[key]);
+      if (!same) this.setState({ readout: next });
+    });
   }
 
   private buildReadout(index: number): ChartReadout {
     const candle = this.candlesCache[index]!;
+    const ic = this.indicatorCache;
     return {
-      time: candle.timestamp,
-      open: candle.open, high: candle.high, low: candle.low, close: candle.close,
-      volume: candle.volume,
-      ma20: this.maCache.ma20[index] ?? null,
-      ma60: this.maCache.ma60[index] ?? null,
-      ma120: this.maCache.ma120[index] ?? null,
+      time: candle.timestamp, open: candle.open, high: candle.high, low: candle.low,
+      close: candle.close, volume: candle.volume,
+      ma20: ic.ma20[index] ?? null, ma60: ic.ma60[index] ?? null, ma120: ic.ma120[index] ?? null,
+      ema20: ic.ema20[index] ?? null, macd: ic.macdDif[index] ?? null,
+      kdjK: ic.kdjK[index] ?? null, rsi: ic.rsi[index] ?? null,
     };
   }
 
-  /** 按时间戳去重并排序：WS 推送可能重复发送同一根未收盘 K 线，图表库要求时间严格递增。 */
-  private dedupedCandles(): DashboardState["market"]["recentCandles"] {
-    const byTime = new Map<number, DashboardState["market"]["recentCandles"][number]>();
-    for (const candle of this.props.state.market.recentCandles) byTime.set(candle.timestamp, candle);
-    const latest = this.props.state.market.latestCandle;
-    if (latest) byTime.set(latest.timestamp, latest);
-    return [...byTime.values()].sort((a, b) => a.timestamp - b.timestamp);
+  // ---------- 画线 ----------
+
+  private syncDrawingsFromStorage(): void {
+    const key = `${this.props.state.symbol}:${this.props.state.interval}`;
+    if (key === this.drawingKey) return;
+    this.drawingKey = key;
+    this.drawingLayer.cancelDraft();
+    this.setState({
+      drawings: ChartDrawingStore.load(this.props.state.symbol, this.props.state.interval),
+      selectedId: null, tool: "none",
+    });
   }
 
-  /** 简单移动平均；不足周期处返回 null，图表上留空而不是画假线。 */
-  private movingAverage(values: number[], period: number): Array<number | null> {
-    const result: Array<number | null> = new Array(values.length).fill(null);
-    let sum = 0;
-    for (let i = 0; i < values.length; i += 1) {
-      sum += values[i]!;
-      if (i >= period) sum -= values[i - period]!;
-      if (i >= period - 1) result[i] = sum / period;
+  private persistDrawings(items: ChartDrawingItem[]): void {
+    ChartDrawingStore.save(this.props.state.symbol, this.props.state.interval, items);
+  }
+
+  /** overlay 点击放置画线点；坐标经图表坐标系换算成时间+价格存储。 */
+  private handleOverlayClick = (event: React.MouseEvent<HTMLCanvasElement>): void => {
+    if (this.state.tool === "none") return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const point = this.drawingLayer.pointFromPixel(event.clientX - rect.left, event.clientY - rect.top);
+    if (!point) return;
+    if (this.state.tool === "horizontal") {
+      const items = [...this.state.drawings, {
+        id: ChartDrawingStore.createId(), kind: "horizontal" as const, p1: point, p2: null, color: DRAW_COLOR,
+      }];
+      this.persistDrawings(items);
+      this.setState({ drawings: items, tool: "none" });
+    } else if (!this.drawingLayer.draftPoint) {
+      this.drawingLayer.draftPoint = point;
+      this.redrawOverlay();
+    } else {
+      const items = [...this.state.drawings, {
+        id: ChartDrawingStore.createId(), kind: "trend" as const,
+        p1: this.drawingLayer.draftPoint, p2: point, color: DRAW_COLOR,
+      }];
+      this.drawingLayer.cancelDraft();
+      this.persistDrawings(items);
+      this.setState({ drawings: items, tool: "none" });
     }
-    return result;
+  };
+
+  private handleOverlayMove = (event: React.MouseEvent<HTMLCanvasElement>): void => {
+    if (!this.drawingLayer.draftPoint) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    this.drawingLayer.draftCursor = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    this.redrawOverlay();
+  };
+
+  private handleContextMenu = (event: React.MouseEvent): void => {
+    if (this.state.tool !== "none") {
+      event.preventDefault();
+      this.cancelDrawing();
+    }
+  };
+
+  private cancelDrawing(): void {
+    this.drawingLayer.cancelDraft();
+    this.setState({ tool: "none", selectedId: null });
+    this.redrawOverlay();
   }
 
-  /** 本地时区完整时间（十字光标标签用）。 */
+  /** 非画线模式点击图表：命中画线则选中（Delete 删除），点空白取消选中。 */
+  private handleChartClick = (param: MouseEventParams): void => {
+    if (this.state.tool !== "none" || !param.point) return;
+    const hit = this.drawingLayer.hitTest(this.state.drawings, param.point.x, param.point.y);
+    if (hit !== this.state.selectedId) this.setState({ selectedId: hit });
+  };
+
+  private redrawOverlay = (): void => {
+    this.drawingLayer.redraw(this.state.drawings, this.state.selectedId);
+  };
+
+  private handleKeyDown = (event: KeyboardEvent): void => {
+    if (event.key === "Escape") {
+      if (this.state.tool !== "none" || this.state.selectedId) this.cancelDrawing();
+    } else if ((event.key === "Delete" || event.key === "Backspace") && this.state.selectedId) {
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      const items = this.state.drawings.filter((d) => d.id !== this.state.selectedId);
+      this.persistDrawings(items);
+      this.setState({ drawings: items, selectedId: null });
+    }
+  };
+
+  // ---------- 工具栏回调 / 全屏 ----------
+
+  private handleToggle = (key: keyof IndicatorToggles): void => {
+    const toggles = { ...this.state.toggles, [key]: !this.state.toggles[key] };
+    try { localStorage.setItem(TOGGLE_STORAGE_KEY, JSON.stringify(toggles)); } catch { /* 静默 */ }
+    this.setState({ toggles });
+  };
+
+  private handleToolChange = (tool: DrawingTool): void => {
+    this.drawingLayer.cancelDraft();
+    this.setState({ tool, selectedId: null });
+    this.redrawOverlay();
+  };
+
+  private handleClearDrawings = (): void => {
+    this.persistDrawings([]);
+    this.setState({ drawings: [], selectedId: null });
+  };
+
+  private handleFullscreen = (): void => {
+    const wrap = this.wrapRef.current;
+    if (!wrap) return;
+    // 全屏可能被浏览器拒绝（无用户手势/iframe 权限），吞掉 rejection 不冒泡成未处理异常。
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+    else void wrap.requestFullscreen().catch(() => undefined);
+  };
+
+  private handleFullscreenChange = (): void => {
+    // 全屏进出后容器尺寸变化，ResizeObserver 会同步图表；这里补一帧 overlay 重绘。
+    requestAnimationFrame(() => this.redrawOverlay());
+  };
+
+  // ---------- 工具 ----------
+
+  private dedupedCandles(): DashboardState["market"]["recentCandles"] {
+    // 按「秒」去重而不是毫秒：库的时间轴是秒级 UTCTimestamp，同一秒内两根
+    // （如 latestCandle 与历史最后一根毫秒不同）floor 后同 time，setData 会
+    // 断言 data must be asc ordered 直接抛错整图崩——这是最可能的崩溃源。
+    // 同时过滤非有限 OHLCV/时间戳的坏数据，宁可少一根也不能崩图。
+    const bySecond = new Map<number, DashboardState["market"]["recentCandles"][number]>();
+    const put = (candle: DashboardState["market"]["recentCandles"][number]): void => {
+      const ok = [candle.timestamp, candle.open, candle.high, candle.low, candle.close, candle.volume]
+        .every((v) => Number.isFinite(v));
+      if (!ok || candle.timestamp <= 0) return;
+      bySecond.set(Math.floor(candle.timestamp / 1000), candle);
+    };
+    for (const candle of this.props.state.market.recentCandles) put(candle);
+    const latest = this.props.state.market.latestCandle;
+    if (latest) put(latest);
+    return [...bySecond.values()].sort((a, b) => a.timestamp - b.timestamp);
+  }
+
   private static formatLocalTime(ms: number): string {
     const d = new Date(ms);
     const pad = (n: number) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  /** 时间轴刻度：本地时区月-日 时:分，跨年时带年份。 */
-  private static formatTick(ms: number): string {
+  /** 横轴刻度按周期自适应：1M 年月、1w/1d 月-日、1h 月-日+时、分钟级时:分（零点显月-日）。 */
+  private formatTick(ms: number): string {
     const d = new Date(ms);
     const pad = (n: number) => String(n).padStart(2, "0");
-    const base = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-    return d.getHours() === 0 && d.getMinutes() === 0 ? base : `${base} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const interval = this.props.state.interval;
+    if (interval === "1M") return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+    if (interval === "1w" || interval === "1d") return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    if (interval === "1h") return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:00`;
+    if (d.getHours() === 0 && d.getMinutes() === 0) return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   public render(): ReactElement {
     const empty = this.props.state.market.recentCandles.length === 0;
     const readout = this.state.readout;
+    const t = this.state.toggles;
     const changePct = readout && readout.open !== 0 ? ((readout.close - readout.open) / readout.open) * 100 : null;
     const up = (changePct ?? 0) >= 0;
     return (
-      <div className="chart-wrap">
-        {/* 读数条：时间 + OHLC + 涨跌幅 + 量 + 三均线值，悬停十字光标时随之变化 */}
+      <div ref={this.wrapRef} className="chart-wrap" onContextMenu={this.handleContextMenu}>
+        <ChartToolbar
+          toggles={t}
+          tool={this.state.tool}
+          hasDrawings={this.state.drawings.length > 0}
+          onToggle={this.handleToggle}
+          onToolChange={this.handleToolChange}
+          onClearDrawings={this.handleClearDrawings}
+          onFullscreen={this.handleFullscreen}
+        />
+        {/* 读数条：OHLC + 涨跌 + 量 + 已开启指标当前值（与线同色） */}
         <div className="chart-readout">
           {readout ? (
             <>
@@ -342,16 +704,30 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
               <span>低 <b>{FormatService.price(readout.low)}</b></span>
               <span>收 <b className={up ? "up" : "down"}>{FormatService.price(readout.close)}</b></span>
               <span className={up ? "up" : "down"}>{changePct === null ? "--" : FormatService.percent(changePct)}</span>
-              <span className="muted">量 {FormatService.quantity(readout.volume)}</span>
-              <span style={{ color: MA_COLORS.ma20 }}>MA20 {FormatService.price(readout.ma20)}</span>
-              <span style={{ color: MA_COLORS.ma60 }}>MA60 {FormatService.price(readout.ma60)}</span>
-              <span style={{ color: MA_COLORS.ma120 }}>MA120 {FormatService.price(readout.ma120)}</span>
+              {t.vol && <span className="muted">量 {FormatService.quantity(readout.volume)}</span>}
+              {t.ma && <span style={{ color: MA_COLORS.ma20 }}>MA20 {FormatService.price(readout.ma20)}</span>}
+              {t.ma && <span style={{ color: MA_COLORS.ma60 }}>MA60 {FormatService.price(readout.ma60)}</span>}
+              {t.ma && <span style={{ color: MA_COLORS.ma120 }}>MA120 {FormatService.price(readout.ma120)}</span>}
+              {t.ema && <span style={{ color: EMA_COLOR }}>EMA20 {FormatService.price(readout.ema20)}</span>}
+              {t.macd && <span style={{ color: MACD_COLORS.dif }}>MACD {readout.macd === null ? "--" : readout.macd.toFixed(2)}</span>}
+              {t.kdj && <span style={{ color: KDJ_COLORS.k }}>KDJ-K {readout.kdjK === null ? "--" : readout.kdjK.toFixed(1)}</span>}
+              {t.rsi && <span style={{ color: RSI_COLOR }}>RSI {readout.rsi === null ? "--" : readout.rsi.toFixed(1)}</span>}
             </>
           ) : (
             <span className="muted">暂无 K 线数据</span>
           )}
         </div>
-        <div ref={this.containerRef} className="chart-box" />
+        {/* 内层画布舞台用独立类名，不与总览外层 chart-stage-wrap 共用，
+            避免两层 flex 互相撑宽把 canvas 推出卡片截断轴标签 */}
+        <div className="chart-canvas-stage">
+          <div ref={this.containerRef} className="chart-box" />
+          <canvas
+            ref={this.overlayRef}
+            className={`chart-overlay${this.state.tool !== "none" ? " drawing" : ""}`}
+            onClick={this.handleOverlayClick}
+            onMouseMove={this.handleOverlayMove}
+          />
+        </div>
         {empty && <div className="empty">暂无 K 线数据（行情未连接或正在加载）</div>}
       </div>
     );
