@@ -206,12 +206,26 @@ private static baseAsset(instId: string, quoteAsset: string): string {
     }).sort((left, right) => left.timestamp - right.timestamp);
   }
 
+  /**
+   * 订阅 K 线实时推送：未收盘 K 线（confirm=0）约每秒推送一次，收盘确认
+   * confirm=1。注意 candle 频道只在 business 网关提供，订到 public 会被
+   * OKX 拒绝（event=error）且永远不推送，图表只能靠 REST 历史静止不动。
+   */
   public async subscribeKlines(symbol: string, interval: string, onCandle: (candle: Candle) => void | Promise<void>, onConnectionChange?: (connected: boolean) => void): Promise<() => Promise<void>> {
     const channel = `candle${ChartInterval.toBar(interval)}`;
-    return this.websocket.connectWithReconnect("public", async (socket) => {
+    return this.websocket.connectWithReconnect("business", async (socket) => {
       socket.send(JSON.stringify({ op: "subscribe", args: [{ channel, instId: symbol }] }));
     }, (raw) => {
       const message = this.websocket.parse(raw);
+      // 订阅被拒必须可见：旧实现静默吞掉 error 事件，K 线不跳动无从排查。
+      if (message?.event === "error") {
+        logger.warn(`OKX K线订阅失败 channel=${channel} instId=${symbol} code=${String(message.code ?? "")} msg=${String(message.msg ?? "")}`);
+        return;
+      }
+      if (message?.event === "subscribe") {
+        logger.info(`OKX K线订阅成功 channel=${channel} instId=${symbol}`);
+        return;
+      }
       if (message?.arg && (message.arg as JsonRecord).channel === channel && Array.isArray(message.data)) {
         const row = (message.data as unknown[][])[0];
         if (!row) return;

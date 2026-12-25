@@ -83,6 +83,8 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
   private lastFittedCount = 0;
   private lastFittedFirstTime = 0;
   private lastFingerprint = "";
+  /** 上次全量/增量同步时的支撑阻力+订单标记键：变化时走全量，增量只处理最后一根 tick。 */
+  private lastMetaKey = "";
   private lastPriceDigits = -1;
   private candlesCache: DashboardState["market"]["recentCandles"] = [];
   private indicatorCache: {
@@ -338,7 +340,14 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
     // 闸三：指纹未变跳过整图 setData，账户/活动推送不重绘。
     const fingerprint = this.fingerprint(candles);
     if (!force && fingerprint === this.lastFingerprint) return;
+    // 实时 tick 快路径：只有最后一根在变（或新根追加）时用 series.update()
+    // 只刷最后一根，K 线随每秒推送跳动；全量 setData 留给切换/指标开关等。
+    if (!force && this.tryIncrementalUpdate(candles)) {
+      this.lastFingerprint = fingerprint;
+      return;
+    }
     this.lastFingerprint = fingerprint;
+    this.lastMetaKey = this.metaKey();
     this.candlesCache = candles;
     const closes = candles.map((c) => c.close);
     const macd = IndicatorService.macd(closes);
@@ -411,6 +420,82 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
       last.close, last.volume, hash, s.strategy.support, s.strategy.resistance, s.orders.length,
       s.orders[0]?.id ?? 0,
     ].join("|");
+  }
+
+  /** 支撑/阻力/订单标记的组合键：这些变了要全量重绘价格线与标记，不走 tick 快路径。 */
+  private metaKey(): string {
+    const s = this.props.state;
+    return [s.strategy.support, s.strategy.resistance, s.orders.length, s.orders[0]?.id ?? 0].join("|");
+  }
+
+  /**
+   * 实时 tick 增量更新：与上一帧相比只有最后一根变化（未收盘 K 线每秒推送）
+   * 或尾部追加一根新 K 线时，用 series.update() 只刷最后一根——价格/高低/量
+   * 与最新价标签随 tick 跳动，指标线尾点同步。不满足条件（切换币种/周期、
+   * 历史被修正、支撑阻力/订单变化）返回 false 交全量 setData。
+   * 注意 update() 只接受 time >= 最后一根的时间，所以前缀必须逐根未变；
+   * 上一根收盘终值若在新根追加时才变化，前缀校验会拦下走全量，不丢数据。
+   */
+  private tryIncrementalUpdate(candles: DashboardState["market"]["recentCandles"]): boolean {
+    const cache = this.candlesCache;
+    if (!this.candleSeries || cache.length === 0) return false;
+    if (candles.length !== cache.length && candles.length !== cache.length + 1) return false;
+    if (candles[0]!.timestamp !== cache[0]!.timestamp) return false;
+    if (this.metaKey() !== this.lastMetaKey) return false;
+    const prefix = candles.length === cache.length ? cache.length - 1 : cache.length;
+    for (let i = 0; i < prefix; i += 1) {
+      if (candles[i]!.timestamp !== cache[i]!.timestamp || candles[i]!.close !== cache[i]!.close) return false;
+    }
+    const last = candles[candles.length - 1]!;
+    const toTime = (ts: number): UTCTimestamp => Math.floor(ts / 1000) as UTCTimestamp;
+    const time = toTime(last.timestamp);
+    const closes = candles.map((c) => c.close);
+    const macd = IndicatorService.macd(closes);
+    const kdj = IndicatorService.kdj(candles);
+    const rsi = IndicatorService.rsi(closes);
+    this.indicatorCache = {
+      ma20: IndicatorService.sma(closes, 20),
+      ma60: IndicatorService.sma(closes, 60),
+      ma120: IndicatorService.sma(closes, 120),
+      ema20: IndicatorService.ema(closes, 20),
+      macdDif: macd.dif,
+      kdjK: kdj.k,
+      rsi,
+    };
+    this.candlesCache = candles;
+    this.applyPriceFormat(last.close);
+    this.candleSeries.update({ time, open: last.open, high: last.high, low: last.low, close: last.close });
+    this.volumeSeries?.update({
+      time, value: last.volume,
+      color: last.close >= last.open ? UP_DOWN[this.props.theme].upBar : UP_DOWN[this.props.theme].downBar,
+    });
+    const tail = candles.length - 1;
+    const updLine = (series: LineApi | null, values: Array<number | null>): void => {
+      const v = values[tail];
+      if (series && v !== null && v !== undefined && Number.isFinite(v)) series.update({ time, value: v });
+    };
+    updLine(this.maSeries.ma20, this.indicatorCache.ma20);
+    updLine(this.maSeries.ma60, this.indicatorCache.ma60);
+    updLine(this.maSeries.ma120, this.indicatorCache.ma120);
+    updLine(this.emaSeries, this.indicatorCache.ema20);
+    updLine(this.macdSeries.dif, macd.dif);
+    updLine(this.macdSeries.dea, macd.dea);
+    const hist = macd.hist[tail];
+    if (this.macdSeries.hist && hist !== null && hist !== undefined && Number.isFinite(hist)) {
+      this.macdSeries.hist.update({
+        time, value: hist,
+        color: hist >= 0 ? UP_DOWN[this.props.theme].upBar : UP_DOWN[this.props.theme].downBar,
+      });
+    }
+    updLine(this.kdjSeries.k, kdj.k);
+    updLine(this.kdjSeries.d, kdj.d);
+    updLine(this.kdjSeries.j, kdj.j);
+    updLine(this.rsiSeries, rsi);
+    try { this.updatePriceLines(last.close); }
+    catch (err) { console.error("[MarketChart] 价格线更新失败，已跳过", err); }
+    if (!this.hovering) this.scheduleReadout(this.buildReadout(tail));
+    this.redrawOverlay();
+    return true;
   }
 
   /** 小币种精度：按价格量级定小数位与 minMove，轴标签不显示 0.00；大价格轴用紧凑 K 格式防截断。 */

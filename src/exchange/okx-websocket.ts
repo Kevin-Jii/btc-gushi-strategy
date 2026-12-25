@@ -15,9 +15,14 @@ export type OkxJsonRecord = Record<string, unknown>;
 export class OkxWebSocketConnector {
   public constructor(private readonly config: OkxConfig) {}
 
-  /** 建立带心跳与指数退避重连的 WS；首次连接失败抛错，之后断线自动重连并回调状态。 */
+  /**
+   * 建立带心跳与指数退避重连的 WS；首次连接失败抛错，之后断线自动重连并回调状态。
+   * kind 对应 OKX 三个网关：public=行情（tickers/books 等）、private=账户/订单、
+   * business=K线 candle 等频道（2023-06 起 candle 只在 business 上提供，
+   * 订到 public 会被拒且不推送——这是 K 线不实时跳动的根因）。
+   */
   public async connectWithReconnect(
-    kind: "public" | "private",
+    kind: "public" | "private" | "business",
     setup: (socket: WebSocket) => Promise<void>,
     onMessage: (raw: WebSocket.RawData) => void,
     onConnectionChange?: (connected: boolean) => void,
@@ -96,7 +101,7 @@ export class OkxWebSocketConnector {
   }
 
 
-  private openSocket(kind: "public" | "private"): WebSocket {
+  private openSocket(kind: "public" | "private" | "business"): WebSocket {
     // 只跑实盘：固定实盘 WS 域名，不带模拟盘标记头。
     const agent = createProxyAgent();
     const socket = new WebSocket(`wss://ws.okx.com:8443/ws/v5/${kind}`, {
