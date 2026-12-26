@@ -57,5 +57,9 @@ export interface LiveTraderOptions {
   onOrder?: (action: LiveTraderAction) => void | Promise<void>;
   getRecentOrders?: () => AiReviewInput["recentOrders"];
   onAiReview?: (input: AiReviewInput, result: AiValidation) => void | Promise<void>;
+  /** 当日盈亏（已实现+未实现，USDT）：每日最大亏损停机守卫用，由仪表盘按订单与持仓计算。 */
+  getDailyPnlUsdt?: () => number;
+  /** 设置开关拦截下单时回调：仪表盘据此写活动日志，前端可见不静默。 */
+  onTradeBlocked?: (detail: string) => void;
 }
 

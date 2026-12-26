@@ -19,6 +19,8 @@ import type { PersistedAiReviewRecord, PersistedOrder, StrategyPerformance } fro
 import { DashboardHttp } from "./dashboard-http.js";
 import { StrategyInstanceModel, type StrategyInstance, type StrategyType } from "../strategies/strategy-instance.js";
 import { StrategyInstanceStore } from "../persistence/strategy-instance-store.js";
+import { GlobalTradingSettingsModel, type GlobalTradingSettings } from "../control/global-trading-settings.js";
+import { GlobalSettingsStore } from "../persistence/global-settings-store.js";
 
 /**
  * 仪表盘运行时：构造时装配各子系统，start() 后开始行情/账户刷新与广播。
@@ -72,12 +74,18 @@ export class DashboardRuntime {
   /** 策略实例列表（策略页新增/编辑/启停）；启动时从存储加载，空则种默认实例。 */
   private strategyInstances: StrategyInstance[] = [];
   private readonly instanceStore: StrategyInstanceStore;
+  /** 全局策略控制设置（设置页开关）：启动加载、改动即时保存并下发执行引擎。 */
+  private globalSettings: GlobalTradingSettings = GlobalTradingSettingsModel.defaults();
+  private readonly settingsStore: GlobalSettingsStore;
+  /** 每日亏损停机已触发标记（按本地日期）：同一天只自动关一次自动开关，不反复打日志。 */
+  private dailyLossHaltedDate = "";
 
   public constructor() {
     this.runtime = createPlatformRuntime(process.env, createStrategyConfig());
     this.aiAdvisor = new LangChainAdvisor(createLangChainAdvisorConfig(process.env));
     this.repository = createPostgresRepository(process.env);
     this.instanceStore = new StrategyInstanceStore(this.repository);
+    this.settingsStore = new GlobalSettingsStore(this.repository);
     this.trader = new LiveTrader(this.runtime.client, {
       config: this.runtime.config.strategy,
       symbol: this.runtime.symbol,
@@ -91,6 +99,8 @@ export class DashboardRuntime {
       onOrder: (action) => this.handleOrderAction(action),
       getRecentOrders: () => this.orders.slice(0, 20).map((order) => ({ exchangeOrderId: order.exchangeOrderId, side: order.side, quantity: order.quantity, price: order.price, reason: order.reason, timestamp: order.timestamp })),
       autoLeverage: Number(process.env.OKX_AUTO_LEVERAGE ?? 3),
+      getDailyPnlUsdt: () => this.dailyPnl().total,
+      onTradeBlocked: (detail) => this.addActivity({ type: "system", title: "下单被全局设置拦截", detail }),
       onAiReview: (input, result) => { const inferredStrategyId = String(input.evaluation.signal.buy) === "MACD_KDJ_BUY" || String(input.evaluation.signal.sell) === "MACD_KDJ_EXIT" ? "macd-kdj-momentum" : "gushi-ma"; const strategyId = this.trader.getStatus().positionStrategyId ?? inferredStrategyId; return this.repository?.saveAiReview({ strategyId, strategyName: this.trader.strategyNames[strategyId], strategyVersion: "1.0.0", interval: this.runtime.client.interval ?? this.runtime.interval, input, result }); },
     });
   }
@@ -168,13 +178,15 @@ export class DashboardRuntime {
     if (this.repository) {
       await this.repository.initialize();
       await this.loadStrategyInstances();
+      await this.loadGlobalSettings();
       const [orders] = await Promise.all([this.repository.loadRecentOrders(100), this.refreshPerformance()]);
       this.orders = orders.map((order, index) => this.toDashboardOrder(order, index));
       this.outcomeReviews = await this.repository.loadTradeOutcomeReviews(20);
       logger.info(`PostgreSQL 已连接，加载 ${orders.length} 条历史订单`);
     } else {
-      logger.warn("PostgreSQL 持久化已通过 POSTGRES_ENABLED=false 关闭，策略实例改存 data/strategy-instances.json");
+      logger.warn("PostgreSQL 持久化已通过 POSTGRES_ENABLED=false 关闭，策略实例与全局设置改存 data/ 目录 JSON 文件");
       await this.loadStrategyInstances();
+      await this.loadGlobalSettings();
     }
     this.repositoryInitialized = true;
   }
@@ -325,7 +337,13 @@ export class DashboardRuntime {
       strategies: this.strategySummaries(status),
       strategyInstances: this.strategyInstanceViews(status),
       orders: this.orders,
-      automation: { enabled: this.enabledStrategyIds.size > 0, strategyIds: [...this.enabledStrategyIds] },
+      automation: {
+        // 有效自动状态 = 总开关 × 自动开关 × 有运行实例，三处页面口径一致。
+        enabled: this.globalSettings.masterTradingEnabled && this.globalSettings.autoTradingEnabled && this.enabledStrategyIds.size > 0,
+        strategyIds: [...this.enabledStrategyIds],
+      },
+      settings: { ...this.globalSettings },
+      settingsRuntime: this.settingsRuntime(),
       executions: this.strategyExecutions(status),
     };
   }
@@ -395,6 +413,89 @@ export class DashboardRuntime {
     await this.enqueueLifecycle(async () => {
       this.assertTradingReady();
       await this.trader.reviewLatest();
+    });
+  }
+
+  /** 启动加载全局设置并下发执行引擎；必须在 trader.start 前完成，首根 K 线就受开关约束。 */
+  private async loadGlobalSettings(): Promise<void> {
+    this.globalSettings = await this.settingsStore.load();
+    this.trader.setGlobalSettings(this.globalSettings);
+    logger.info(`全局策略控制设置已加载（总开关 ${this.globalSettings.masterTradingEnabled ? "开" : "关"} · 自动 ${this.globalSettings.autoTradingEnabled ? "开" : "关"} · 方向 ${this.globalSettings.directionMode}）`);
+  }
+
+  /**
+   * 设置页局部更新：合并校验 → 持久化 → 即时下发执行引擎 → 写活动日志。
+   * 保存失败直接抛错，页面提示且开关回滚到后端状态，不假装已生效。
+   */
+  public async updateGlobalSettings(body: string): Promise<DashboardState> {
+    let parsed: unknown;
+    try { parsed = JSON.parse(body) as unknown; } catch { throw new Error("设置请求格式无效"); }
+    const before = this.globalSettings;
+    const next = GlobalTradingSettingsModel.applyPatch(before, parsed);
+    const changes = GlobalTradingSettingsModel.describeChanges(before, next);
+    if (changes.length === 0) return this.state();
+    next.updatedAt = Date.now();
+    await this.settingsStore.save(next);
+    this.globalSettings = next;
+    this.trader.setGlobalSettings(next);
+    this.addActivity({ type: "system", title: "全局设置已更新", detail: changes.join("；") });
+    return this.state();
+  }
+
+  /** 当日盈亏：本地日期内已实现（卖出订单）+ 当前持仓未实现，每日亏损停机口径。 */
+  private dailyPnl(): { realized: number; unrealized: number; total: number } {
+    const now = new Date();
+    const realized = this.orders
+      .filter((order) => order.side === "SELL" && order.realizedProfit !== undefined)
+      .filter((order) => {
+        const at = new Date(order.timestamp);
+        return at.getFullYear() === now.getFullYear() && at.getMonth() === now.getMonth() && at.getDate() === now.getDate();
+      })
+      .reduce((sum, order) => sum + (order.realizedProfit ?? 0), 0);
+    const status = this.trader.getStatus();
+    const markPrice = this.latestPrice || status.latestCandle?.close || 0;
+    const unrealized = status.position && markPrice > 0
+      ? (markPrice - status.position.entryPrice) * status.position.quantity
+      : 0;
+    return { realized, unrealized, total: realized + unrealized };
+  }
+
+  /** 设置运行态组装：当日盈亏与停机触发状态，设置页直接展示不自己算。 */
+  private settingsRuntime(): DashboardState["settingsRuntime"] {
+    const pnl = this.dailyPnl();
+    return {
+      dailyRealizedPnl: pnl.realized,
+      dailyUnrealizedPnl: pnl.unrealized,
+      dailyPnl: pnl.total,
+      dailyLossLimitReached: this.globalSettings.dailyMaxLossUsdt > 0 && pnl.total <= -this.globalSettings.dailyMaxLossUsdt,
+    };
+  }
+
+  /**
+   * 每日亏损停机执行：达到上限且自动开关还开着时，自动关闭自动交易并持久化，
+   * 同一天只触发一次。入场守卫同时独立拦截，双保险不依赖本检查时机。
+   */
+  private async checkDailyLossHalt(): Promise<void> {
+    const limit = this.globalSettings.dailyMaxLossUsdt;
+    if (limit <= 0 || !this.globalSettings.autoTradingEnabled) return;
+    const today = new Date().toLocaleDateString("zh-CN");
+    if (this.dailyLossHaltedDate === today) return;
+    const pnl = this.dailyPnl();
+    if (pnl.total > -limit) return;
+    this.dailyLossHaltedDate = today;
+    const next = { ...this.globalSettings, autoTradingEnabled: false, updatedAt: Date.now() };
+    try {
+      await this.settingsStore.save(next);
+    } catch (error) {
+      logger.error(`每日亏损停机保存设置失败：${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    this.globalSettings = next;
+    this.trader.setGlobalSettings(next);
+    this.addActivity({
+      type: "system",
+      title: "每日最大亏损停机已触发",
+      detail: `当日盈亏 ${pnl.total.toFixed(2)} USDT 达到上限 -${limit} USDT，自动交易已关闭（已有仓位止损仍生效，设置页可重新打开）`,
     });
   }
 
@@ -784,6 +885,7 @@ export class DashboardRuntime {
       this.previousBalance = new Map(next.map((balance) => [balance.asset, balance.free + balance.locked]));
       this.lastAccountUpdate = Date.now();
       this.accountError = null;
+      void this.checkDailyLossHalt();
       if (changed && this.previousBalance.size > 0) {
         this.addActivity({ type: "balance", title: "账户余额已更新", detail: `${this.trader.quoteAsset} 可用 ${DashboardHttp.formatNumber(next.find((row) => row.asset === this.trader.quoteAsset)?.free ?? 0)}` });
       }

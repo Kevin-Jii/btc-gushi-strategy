@@ -202,6 +202,22 @@ export class PostgresRepository implements TradingPersistence {
     );
   }
 
+  /** 读取键值设置（全局策略控制开关等）；不存在返回 null，由上层回退默认值。 */
+  public async loadAppSetting(key: string): Promise<unknown> {
+    const result = await this.pool.query(`SELECT setting_value FROM app_settings WHERE setting_key = $1`, [key]);
+    return result.rows[0]?.setting_value ?? null;
+  }
+
+  /** 保存键值设置（按 key upsert，整体覆盖 JSON 值）。 */
+  public async saveAppSetting(key: string, value: unknown): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO app_settings (setting_key, setting_value, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = NOW()`,
+      [key, JSON.stringify(value)],
+    );
+  }
+
   /** 删除策略实例；内置实例的删除拦截在上层业务做，这里只执行。 */
   public async deleteStrategyInstance(id: string): Promise<void> {
     await this.pool.query(`DELETE FROM strategy_instances WHERE id = $1`, [id]);

@@ -7,12 +7,12 @@
  */
 import { Component } from "react";
 import type { ReactElement } from "react";
-import { Activity, Bot, LayoutDashboard, Target, Wallet } from "lucide-react";
+import { Activity, Bot, LayoutDashboard, Settings, Target, Wallet } from "lucide-react";
 import type { DashboardState } from "../../../src/dashboard/dashboard-types.js";
 import type { SocketStatus } from "../services/DashboardSocket.js";
 
 /** 后台页面标识，App 用它决定内容区渲染哪个页面。 */
-export type AdminPage = "overview" | "positions" | "strategy" | "ai" | "activity";
+export type AdminPage = "overview" | "positions" | "strategy" | "ai" | "activity" | "settings";
 
 interface SidebarProps {
   page: AdminPage;
@@ -29,6 +29,7 @@ export class Sidebar extends Component<SidebarProps> {
     { page: "strategy", label: "策略信号", icon: <Target size={18} /> },
     { page: "ai", label: "AI 审核", icon: <Bot size={18} /> },
     { page: "activity", label: "运行日志", icon: <Activity size={18} /> },
+    { page: "settings", label: "设置", icon: <Settings size={18} /> },
   ];
 
   public render(): ReactElement {
@@ -72,6 +73,10 @@ export class Sidebar extends Component<SidebarProps> {
           <span>
             <span className={`dot ${state.connection.userData ? "on" : "off"}`} />
             账户流 {state.connection.userData ? "正常" : "断开"}
+          </span>
+          <span title="全局策略控制开关状态，设置页可改">
+            <span className={`dot ${state.settings.masterTradingEnabled && state.settings.autoTradingEnabled ? "on" : "off"}`} />
+            {!state.settings.masterTradingEnabled ? "总开关已关闭" : !state.settings.autoTradingEnabled ? "自动交易已关闭" : state.settings.blockStrategySellExisting ? "禁止策略卖出中" : "策略控制正常"}
           </span>
           <span className="badge live" style={{ textAlign: "center" }} title="真实资金交易">
             实盘环境 · 真实资金

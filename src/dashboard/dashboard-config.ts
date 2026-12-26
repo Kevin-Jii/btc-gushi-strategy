@@ -12,8 +12,8 @@ export class DashboardConfig {
   public static readonly projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   /** 前端构建产物目录，静态文件服务从此读取。 */
   public static readonly webDist = path.join(DashboardConfig.projectRoot, "web", "dist");
-  /** HTTP/WS 监听端口，默认 8787。 */
-  public static readonly port = Number(process.env.DASHBOARD_PORT ?? 8787);
+  /** HTTP/WS 监听端口，默认 18787（避开常用端口），可用 DASHBOARD_PORT 覆盖。 */
+  public static readonly port = Number(process.env.DASHBOARD_PORT ?? 18787);
   /** 监听地址，默认只绑本机回环。 */
   public static readonly host = process.env.DASHBOARD_HOST ?? "127.0.0.1";
   /** 鉴权令牌；未设置时仅允许本机回环访问。 */

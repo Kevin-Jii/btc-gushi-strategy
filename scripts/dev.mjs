@@ -29,20 +29,36 @@ class DevLauncher {
   #shuttingDown = false;
 
   /**
-   * 后端端口：优先环境变量 DASHBOARD_PORT，其次 .env 里的同名配置
-   * （只读这一行端口号，不碰其他配置），默认 8787。
+   * 读端口配置：优先进程环境变量，其次 .env 里的同名行
+   * （只读端口号那一行，不碰其他配置），都没有用默认值。
+   * @param {string[]} names 依次尝试的变量名
+   * @param {number} fallback 默认端口
    */
-  static backendPort() {
-    const fromEnv = Number(process.env.DASHBOARD_PORT);
-    if (Number.isInteger(fromEnv) && fromEnv > 0) return fromEnv;
+  static resolvePort(names, fallback) {
+    for (const name of names) {
+      const fromEnv = Number(process.env[name]);
+      if (Number.isInteger(fromEnv) && fromEnv > 0 && fromEnv <= 65535) return fromEnv;
+    }
     try {
       const envFile = readFileSync(path.join(projectRoot, ".env"), "utf8");
-      const match = envFile.match(/^\s*DASHBOARD_PORT\s*=\s*(\d+)\s*$/m);
-      if (match) return Number(match[1]);
+      for (const name of names) {
+        const match = envFile.match(new RegExp(`^\\s*${name}\\s*=\\s*(\\d+)\\s*$`, "m"));
+        if (match) return Number(match[1]);
+      }
     } catch {
       // 没有 .env 就用默认端口，不报错。
     }
-    return 8787;
+    return fallback;
+  }
+
+  /** 后端端口：DASHBOARD_PORT，默认 18787（避开常用端口）。 */
+  static backendPort() {
+    return DevLauncher.resolvePort(["DASHBOARD_PORT"], 18787);
+  }
+
+  /** 前端端口：VITE_PORT（或 PORT），默认 15173，与 vite.config.ts 口径一致。 */
+  static frontendPort() {
+    return DevLauncher.resolvePort(["VITE_PORT", "PORT"], 15173);
   }
 
   /**
@@ -162,7 +178,7 @@ class DevLauncher {
       return;
     }
 
-    console.log("[启动器] 后端就绪，启动前端…");
+    console.log(`[启动器] 后端就绪，启动前端…访问 http://127.0.0.1:${DevLauncher.frontendPort()}`);
     this.#frontend = this.#spawnWithPrefix("前端", DevLauncher.resolveBin("vite"), []);
     this.#frontend.on("exit", (code) => {
       if (!this.#shuttingDown) {

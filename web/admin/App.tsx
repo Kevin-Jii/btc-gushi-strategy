@@ -21,6 +21,7 @@ import { PositionsPage } from "./pages/PositionsPage.js";
 import { StrategyPage } from "./pages/StrategyPage.js";
 import { AiPage } from "./pages/AiPage.js";
 import { ActivityPage } from "./pages/ActivityPage.js";
+import { SettingsPage } from "./pages/SettingsPage.js";
 import { ConnectionOverlay } from "./components/ConnectionOverlay.js";
 
 /** 后端未连通时的空状态：字段与 DashboardState 一一对应，页面据此显示“--/暂无”。 */
@@ -34,12 +35,14 @@ const EMPTY_STATE: DashboardState = {
   ai: { enabled: false, decisionMode: "advisory", model: "gpt-4o-mini", latest: null, history: [], outcomeReviews: [] },
   activity: [], strategies: [], strategyInstances: [], orders: [],
   automation: { enabled: false, strategyIds: [] }, executions: [],
+  settings: { masterTradingEnabled: true, autoTradingEnabled: true, directionMode: "both", blockNewPositions: false, blockStrategySellExisting: false, blockStopLossSell: false, maxSingleMarginUsdt: 0, maxPositionNotionalUsdt: 0, dailyMaxLossUsdt: 0, updatedAt: 0 },
+  settingsRuntime: { dailyRealizedPnl: 0, dailyUnrealizedPnl: 0, dailyPnl: 0, dailyLossLimitReached: false },
 };
 
 /** 当前页面持久化键：只存页面标识，不涉及任何交易数据。 */
 const PAGE_STORAGE_KEY = "admin-page";
 /** 合法页面标识集合：hash / localStorage 里的值先过这道校验，非法一律回退默认总览。 */
-const ADMIN_PAGES: ReadonlySet<string> = new Set(["overview", "positions", "strategy", "ai", "activity"]);
+const ADMIN_PAGES: ReadonlySet<string> = new Set(["overview", "positions", "strategy", "ai", "activity", "settings"]);
 
 /** 把任意来源的字符串解析成合法页面标识，非法返回 null（调用方决定回退顺序）。 */
 function parseAdminPage(value: string | null | undefined): AdminPage | null {
@@ -307,6 +310,8 @@ export class App extends Component<Record<string, never>, AppState> {
         return <AiPage state={dashboard} api={this.api} />;
       case "activity":
         return <ActivityPage state={dashboard} socketStatus={socketStatus} />;
+      case "settings":
+        return <SettingsPage state={dashboard} api={this.api} />;
       default:
         return (
           <OverviewPage

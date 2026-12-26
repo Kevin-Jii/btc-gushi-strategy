@@ -6,8 +6,10 @@ import type { Candle, Position } from "../data/types.js";
 import type { LiveTraderAction } from "../live/live-trader.js";
 import type { AiDecisionMode, AiTradeOutcomeReview, AiValidation } from "../ai/ai-types.js";
 import type { StrategyInstance } from "../strategies/strategy-instance.js";
+import type { GlobalTradingSettings } from "../control/global-trading-settings.js";
 
 export type { StrategyInstance } from "../strategies/strategy-instance.js";
+export type { GlobalTradingSettings, StrategyDirectionMode } from "../control/global-trading-settings.js";
 
 /**
  * 策略实例的页面视图：配置 + 运行状态 + 当前信号 + 近期绩效。
@@ -148,6 +150,15 @@ export interface DashboardState {
   automation: {
     enabled: boolean;
     strategyIds: string[];
+  };
+  /** 全局策略控制设置（设置页开关），与执行引擎守卫同一份数据。 */
+  settings: GlobalTradingSettings;
+  /** 设置相关运行态：当日盈亏与每日亏损停机是否已触发，设置页直接展示。 */
+  settingsRuntime: {
+    dailyRealizedPnl: number;
+    dailyUnrealizedPnl: number;
+    dailyPnl: number;
+    dailyLossLimitReached: boolean;
   };
   executions: StrategyExecution[];
 }

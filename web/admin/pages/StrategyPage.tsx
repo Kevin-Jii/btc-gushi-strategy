@@ -55,8 +55,12 @@ export class StrategyPage extends Component<StrategyPageProps, StrategyPageState
             <span className="small muted">
               当前 {state.symbol} · {state.interval} · 运行中 {runningCount} 条 · 已启用 {enabledCount} 条 · 共 {instances.length} 条
             </span>
-            <span className={runningCount > 0 ? "badge strategy-running" : "badge"}>
-              {runningCount > 0 ? "自动交易运行中" : "自动交易未运行"}
+            <span className={runningCount > 0 && state.settings.masterTradingEnabled && state.settings.autoTradingEnabled ? "badge strategy-running" : "badge"}>
+              {!state.settings.masterTradingEnabled
+                ? "全局总开关已关闭"
+                : !state.settings.autoTradingEnabled
+                  ? "自动交易总开关已关闭（设置页）"
+                  : runningCount > 0 ? "自动交易运行中" : "自动交易未运行"}
             </span>
           </div>
           <div className="row">

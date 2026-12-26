@@ -17,6 +17,7 @@ import type { LiveTraderAction, LiveTraderOptions, LiveTraderStatus } from "./li
 import { TradeLock } from "../utils/trade-lock.js";
 import { LiveStrategyEvaluator } from "./live-strategy-evaluator.js";
 import { ChartInterval } from "../exchange/interval.js";
+import { GlobalTradingSettingsModel, type CloseKind, type GlobalTradingSettings, type TradeSource } from "../control/global-trading-settings.js";
 
 export type { LiveTraderAction, LiveTraderOptions, LiveTraderStatus } from "./live-trader-types.js";
 
@@ -60,6 +61,10 @@ export class LiveTrader {
    */
   private lifecycleChain: Promise<void> = Promise.resolve();
   private readonly evaluator: LiveStrategyEvaluator;
+  /** 全局策略控制设置（设置页开关）：仪表盘启动时加载下发，改动即时同步。 */
+  private globalSettings: GlobalTradingSettings = GlobalTradingSettingsModel.defaults();
+  /** 最近一次拦截通知键（原因+K线时间）：同一根 K 线同一原因只通知一次，防日志刷屏。 */
+  private lastBlockedKey = "";
 
   /** 交易串行锁入口：手动/自动/平仓排队执行，杜绝并发重复下单。 */
   private withTradeLock<T>(operation: () => Promise<T>): Promise<T> {
@@ -185,10 +190,26 @@ export class LiveTrader {
     if (params) this.strategyParams[strategyId] = params;
     else delete this.strategyParams[strategyId];
   }
+  /** 下发全局设置（设置页改动/启动加载）：只影响之后的下单判定，不动已有持仓。 */
+  public setGlobalSettings(settings: GlobalTradingSettings): void {
+    this.globalSettings = { ...settings };
+    this.emitUpdate();
+  }
   public get quoteAsset(): string { return this.currentQuoteAsset; }
+
+  /** 拦截通知：日志 + 回调仪表盘写活动记录；同一根 K 线同一原因只报一次。 */
+  private notifyBlocked(detail: string): void {
+    const key = `${this.lastEvaluatedCandleTimestamp}:${detail}`;
+    if (key === this.lastBlockedKey) return;
+    this.lastBlockedKey = key;
+    logger.warn(`下单被全局设置拦截：${detail}`);
+    try { this.options.onTradeBlocked?.(detail); } catch { /* 日志回调失败不影响交易主流程 */ }
+  }
 
   /** 手动交易入口，供受控 Dashboard 操作使用。 */
   public async reviewManualBuy(input: { leverage: number; marginAmount: number; contracts?: number }): Promise<AiValidation | null> {
+    const guard = GlobalTradingSettingsModel.checkEntry(this.globalSettings, "manual", input.marginAmount, input.leverage, 0);
+    if (!guard.allowed) throw new Error(guard.reason ?? "手动买入被全局设置拦截");
     if (this.position) throw new Error("当前已有持仓，不能重复买入");
     if (!Number.isInteger(input.leverage) || input.leverage < 1 || input.leverage > 100) throw new Error("杠杆必须是 1 到 100 的整数");
     if (!Number.isFinite(input.marginAmount) || input.marginAmount <= 0) throw new Error("保证金金额必须大于 0");
@@ -212,13 +233,15 @@ export class LiveTrader {
     if (this.options.aiAdvisor?.enabled && (this.manualReviewFingerprint !== JSON.stringify(input) || !this.manualReviewResult || this.manualReviewResult.source === "error" || !this.manualReviewResult.positionSizingApproved)) throw new Error("本次下单参数尚未通过 AI 仓位审核，已阻止手动下单");
     if (!Number.isInteger(input.leverage) || input.leverage < 1 || input.leverage > 100) throw new Error("杠杆必须是 1 到 100 的整数");
     if (!Number.isFinite(input.marginAmount) || input.marginAmount <= 0) throw new Error("保证金金额必须大于 0");
-    await this.openPosition(this.latestCandle?.close ?? 0, `manual-buy · ${input.leverage}x · ${input.marginAmount} USDT`, input.marginAmount, input.leverage, input.contracts);
+    await this.openPosition(this.latestCandle?.close ?? 0, `manual-buy · ${input.leverage}x · ${input.marginAmount} USDT`, input.marginAmount, input.leverage, input.contracts, "gushi-ma", "manual");
   }
 
   public async manualSell(): Promise<void> {
     return this.withTradeLock(async () => {
       if (!this.position) throw new Error("当前没有可卖出的持仓");
-      await this.closePosition("manual-sell");
+      const guard = GlobalTradingSettingsModel.checkClose(this.globalSettings, "manual");
+      if (!guard.allowed) throw new Error(guard.reason ?? "手动卖出被全局设置拦截");
+      await this.closePosition("manual-sell", "manual");
     });
   }
 
@@ -359,20 +382,30 @@ export class LiveTrader {
       if (this.position) {
         // 先用此前峰值评估止损，再更新峰值，避免同根 K 线先高后低的乐观假设。
         const riskExit = this.evaluatePositionRisk(candle);
-        if (riskExit) { await this.closePosition(riskExit); return; }
-        if (exitEvaluation?.signal.sell) { await this.closePosition(exitEvaluation.signal.sell); return; }
+        if (riskExit) { await this.closePosition(riskExit, "stopLoss"); return; }
+        if (exitEvaluation?.signal.sell) { await this.closePosition(exitEvaluation.signal.sell, "signal"); return; }
         this.position.peakPrice = Math.max(this.position.peakPrice, candle.high);
       }
 
       const wantsEntry = this.automationEnabled && !this.position && entryStrategyId !== undefined && entryEvaluation !== null
         && this.riskManager.canEnter(this.candles.length - 1, this.options.config.cooldownBars);
       if (!wantsEntry || !entryStrategyId || !entryEvaluation?.signal.buy) return;
+      // 全局设置守卫在 AI 审核之前：被拦截就不再浪费审核，原因写日志前端可见。
+      const leverage = this.strategyParams[entryStrategyId]?.leverage ?? this.options.autoLeverage ?? 3;
+      const balances = await this.client.getBalances();
+      const freeQuote = balances.find((balance) => balance.asset === this.currentQuoteAsset)?.free ?? 0;
+      const desiredMargin = freeQuote * (this.strategyParams[entryStrategyId]?.positionFraction ?? this.options.positionFraction);
+      const guard = GlobalTradingSettingsModel.checkEntry(
+        this.globalSettings, "strategy", desiredMargin, leverage, this.options.getDailyPnlUsdt?.() ?? 0,
+      );
+      if (!guard.allowed) { this.notifyBlocked(`${entryStrategyId} 入场信号 ${entryEvaluation.signal.buy}：${guard.reason}`); return; }
+      if (guard.capped) logger.info(`策略入场保证金按设置上限缩量：${desiredMargin.toFixed(2)} → ${(guard.marginUsdt ?? 0).toFixed(2)} USDT`);
       const review = await this.runAiReview(candle, entryEvaluation, true);
       if (this.options.aiAdvisor?.enabled && !review?.allowEntry) {
         logger.info(`AI 未放行 ${entryStrategyId} 本次策略入场`);
         return;
       }
-      await this.openPosition(candle.close, entryEvaluation.signal.buy, undefined, this.strategyParams[entryStrategyId]?.leverage ?? this.options.autoLeverage ?? 3, undefined, entryStrategyId);
+      await this.openPosition(candle.close, entryEvaluation.signal.buy, guard.marginUsdt, leverage, undefined, entryStrategyId, "strategy");
     });
   }
 
@@ -406,11 +439,21 @@ export class LiveTrader {
     return result;
   }
 
-  private async openPosition(price: number, reason: string, manualMarginAmount?: number, leverage?: number, contracts?: number, strategyId: "gushi-ma" | "macd-kdj-momentum" = "gushi-ma"): Promise<void> {
+  private async openPosition(price: number, reason: string, manualMarginAmount?: number, leverage?: number, contracts?: number, strategyId: "gushi-ma" | "macd-kdj-momentum" = "gushi-ma", source: TradeSource = "strategy"): Promise<void> {
     const balances = await this.client.getBalances();
     const quote = balances.find((balance) => balance.asset === this.currentQuoteAsset);
     // quoteAmount 语义：永续=保证金（名义=保证金×杠杆，由 marketBuy 换算），现货=花费金额。
-    const quoteAmount = manualMarginAmount !== undefined ? manualMarginAmount : (quote?.free ?? 0) * (this.strategyParams[strategyId]?.positionFraction ?? this.options.positionFraction);
+    const desiredAmount = manualMarginAmount !== undefined ? manualMarginAmount : (quote?.free ?? 0) * (this.strategyParams[strategyId]?.positionFraction ?? this.options.positionFraction);
+    // 下单前最后一道统一校验：设置在信号评估后被改动也能拦住；手动只看总开关。
+    const guard = GlobalTradingSettingsModel.checkEntry(
+      this.globalSettings, source, desiredAmount, leverage ?? 1, this.options.getDailyPnlUsdt?.() ?? 0,
+    );
+    if (!guard.allowed) {
+      if (source === "manual") throw new Error(guard.reason ?? "手动买入被全局设置拦截");
+      this.notifyBlocked(`${strategyId} 入场 ${reason}：${guard.reason}`);
+      return;
+    }
+    const quoteAmount = guard.marginUsdt ?? desiredAmount;
     if (manualMarginAmount !== undefined && manualMarginAmount > (quote?.free ?? 0)) throw new Error(`保证金超过可用 ${this.currentQuoteAsset}：${manualMarginAmount}`);
     if (leverage && this.client.setLeverage) await this.client.setLeverage(this.currentSymbol, leverage);
     const fill = await this.executor.buyWithQuote(quoteAmount, leverage, contracts);
@@ -444,8 +487,19 @@ export class LiveTrader {
     return riskExit?.reason ?? null;
   }
 
-  private async closePosition(reason: string): Promise<void> {
+  private async closePosition(reason: string, kind: CloseKind = "signal"): Promise<void> {
     if (!this.position) return;
+    // 平仓前统一校验：信号/止损/手动分开控制，被拦截保留仓位并写日志不静默。
+    const guard = GlobalTradingSettingsModel.checkClose(this.globalSettings, kind);
+    if (!guard.allowed) {
+      if (kind === "manual") throw new Error(guard.reason ?? "手动卖出被全局设置拦截");
+      this.notifyBlocked(`${kind === "stopLoss" ? "止损" : "信号"}卖出 ${reason}：${guard.reason}`);
+      // 信号卖出被拦时仍更新峰值，止损保护口径不因拦截而失真。
+      if (kind === "signal" && this.latestCandle) {
+        this.position.peakPrice = Math.max(this.position.peakPrice, this.latestCandle.high);
+      }
+      return;
+    }
     const position = this.position;
     const fill = await this.executor.sellQuantity(position.quantity);
     if (fill.executedQuantity > 0) {

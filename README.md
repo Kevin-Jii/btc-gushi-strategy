@@ -57,12 +57,20 @@ The dashboard keeps API credentials on the Node.js server. The React page only
 receives sanitized account, strategy, market, and activity state.
 
 ```bash
-npm run start
+npm run dev
 ```
 
-This single command starts both the Node.js dashboard backend and the Vite
-frontend. Open `http://127.0.0.1:5173`; Vite proxies `/api` and `/ws` to the
-backend on port `8787`.
+This starts the backend first, waits for its health check, then starts the
+Vite frontend. Open `http://127.0.0.1:15173`; Vite proxies `/api` and `/ws`
+to the backend on port `18787`. Ports are configurable: frontend via
+`VITE_PORT` (or `PORT`), backend via `DASHBOARD_PORT` (in `.env` or the
+shell environment). `npm run start` builds and serves the frontend from the
+backend directly at `http://127.0.0.1:18787`.
+
+If `DASHBOARD_TOKEN` is set, log in once by opening
+`http://127.0.0.1:15173/?token=<DASHBOARD_TOKEN>` (dev) or
+`http://127.0.0.1:18787/?token=<DASHBOARD_TOKEN>` (backend-served); the
+backend then sets an HttpOnly cookie for subsequent requests.
 
 The backend-only command remains available as `npm run dashboard` for server
 diagnostics. PostgreSQL persistence is enabled by default; set `DATABASE_URL` to your PostgreSQL connection string. For a local database, run `docker compose up -d postgres` after copying `.env.example` to `.env`. To intentionally run without persistence, set `POSTGRES_ENABLED=false`. The schema is applied automatically at dashboard startup. Historical replay APIs support filters such as `/api/orders?symbol=BTC-USDT&side=SELL&limit=100`, `/api/ai-reviews?limit=100`, and `/api/performance?strategyId=gushi-ma`.

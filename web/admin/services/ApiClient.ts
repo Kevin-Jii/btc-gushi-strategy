@@ -5,7 +5,7 @@
  * 协作：App 创建单例并分发给各页面/面板；实时状态推送不在这里，走 DashboardSocket。
  * 约定：非 2xx 一律抛 Error，消息优先取后端返回的 error 字段，调用方负责提示用户。
  */
-import type { DashboardState } from "../../../src/dashboard/dashboard-types.js";
+import type { DashboardState, GlobalTradingSettings } from "../../../src/dashboard/dashboard-types.js";
 export class ApiClient {
   /** 统一 POST JSON 并解析响应；失败抛错，成功返回解析后的数据。 */
   private async post<T>(path: string, body: unknown): Promise<T> {
@@ -85,6 +85,11 @@ export class ApiClient {
   /** 全部暂停：停用所有实例，不影响已有持仓止损。 */
   public pauseAllStrategyInstances(): Promise<DashboardState> {
     return this.post("/api/strategy-instances/pause-all", {});
+  }
+
+  /** 更新全局策略控制设置（局部字段）：后端合并校验+持久化+即时生效，返回最新状态。 */
+  public updateSettings(patch: Partial<GlobalTradingSettings>): Promise<DashboardState> {
+    return this.post("/api/settings", patch);
   }
 
   public aiReview(analysisType: string): Promise<unknown> {

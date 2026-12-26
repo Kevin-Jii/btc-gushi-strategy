@@ -39,6 +39,8 @@ export class DashboardRoutes {
     "/api/interval": { method: "POST", errorStatus: 400, handler: async (request, response) => { await runtime.switchInterval(await DashboardHttp.readBody(request)); DashboardHttp.json(response, 200, runtime.state()); } },
     "/api/ai-chat": { method: "POST", handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.chatWithAi(await DashboardHttp.readBody(request))); } },
     "/api/ai-review": { method: "POST", handler: async (_request, response) => { await runtime.reviewLatest(); DashboardHttp.json(response, 200, runtime.state()); } },
+    // 全局设置：局部更新合并校验后持久化并即时下发执行引擎，返回最新状态。
+    "/api/settings": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.updateGlobalSettings(await DashboardHttp.readBody(request))); } },
     "/api/automation": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.configureAutomation(await DashboardHttp.readBody(request))); } },
     // 策略实例 CRUD：新增/编辑/启停/删除/全部暂停，参数校验错误统一 400 并带中文原因。
     "/api/strategy-instances": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.createStrategyInstance(await DashboardHttp.readBody(request))); } },

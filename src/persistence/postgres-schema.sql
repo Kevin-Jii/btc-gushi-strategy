@@ -109,3 +109,11 @@ CREATE TABLE IF NOT EXISTS strategy_instances (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 全局键值设置：设置页策略控制开关（总开关/方向/仓位上限/每日亏损等）。
+-- 一行一个键，setting_value 存完整 JSON，重启后按原开关恢复。
+CREATE TABLE IF NOT EXISTS app_settings (
+  setting_key TEXT PRIMARY KEY,
+  setting_value JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
