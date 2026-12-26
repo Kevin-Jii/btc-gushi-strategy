@@ -4,9 +4,10 @@
 import type { AccountBalance, ExchangePosition, SpotInstrument } from "../exchange/trading-types.js";
 import type { Candle, Position } from "../data/types.js";
 import type { LiveTraderAction } from "../live/live-trader.js";
-import type { AiDecisionMode, AiTradeOutcomeReview, AiValidation } from "../ai/ai-types.js";
+import type { AiDecisionMode, AiMathAnalysis, AiTradeOutcomeReview, AiValidation } from "../ai/ai-types.js";
 import type { StrategyInstance } from "../strategies/strategy-instance.js";
 import type { GlobalTradingSettings } from "../control/global-trading-settings.js";
+import type { MarkovPositionAnalysis, MarkovSnapshot } from "../math-models/markov-chain.js";
 
 export type { StrategyInstance } from "../strategies/strategy-instance.js";
 export type { GlobalTradingSettings, StrategyDirectionMode } from "../control/global-trading-settings.js";
@@ -68,6 +69,8 @@ export interface DashboardOrder {
   strategyName: string;
   symbol: string;
   side: "BUY" | "SELL";
+  /** 仓位方向徽标：long=多，short=空；旧订单缺失时前端按 reason 推断。 */
+  positionSide?: "long" | "short";
   quantity: number;
   price: number;
   reason: string;
@@ -141,6 +144,10 @@ export interface DashboardState {
     latest: AiValidation | null;
     history: AiValidation[];
     outcomeReviews: Array<{ strategyId: string; symbol: string; realizedProfit: number; realizedProfitPercent: number; review: AiTradeOutcomeReview }>;
+    /** 最近一次 AI 数学分析（手动/定时）；未分析过为 null，只分析不下单。 */
+    mathAnalysis: AiMathAnalysis | null;
+    /** AI 数学分析历史（最近 10 次，新的在前）。 */
+    mathAnalysisHistory: AiMathAnalysis[];
   };
   activity: DashboardActivity[];
   strategies: StrategyDashboardSummary[];
@@ -210,6 +217,54 @@ export interface DashboardState {
         buy: boolean | null;
         sell: boolean | null;
         reason: string;
+      };
+      /** EMA+威廉分型展示读数（当前图表周期同函数评估；做空仅展示）。 */
+      emaFractal: {
+        ema20: number | null;
+        ema50: number | null;
+        ema100: number | null;
+        alignment: "long" | "short" | "tangled" | null;
+        latestUpFractalPrice: number | null;
+        latestDownFractalPrice: number | null;
+        longEntry: boolean | null;
+        shortSignal: boolean | null;
+        reason: string;
+        note: string;
+      };
+      /** 马尔可夫概率矩阵（只分析展示）：转移矩阵/稳态/n 步展望 + 持仓先触发概率。 */
+      markov: MarkovSnapshot & {
+        /** 矩阵计算周期：可与图表/实盘策略周期不同，只影响概率矩阵展示与 AI 引用口径。 */
+        interval: string;
+        /** 矩阵计算标的（与当前交易对一致，切换标的后旧矩阵作废）。 */
+        symbol: string;
+        /** 有持仓/订单时的持仓分析；无持仓为 null，页面展示通用矩阵+提示。 */
+        positionAnalysis: MarkovPositionAnalysis | null;
+        /** 持仓摘要（方向/入场/现价/数量/来源）；无持仓为 null。 */
+        positionSummary: {
+          side: "long" | "short";
+          entryPrice: number;
+          markPrice: number;
+          quantity: number;
+          source: string;
+        } | null;
+      };
+      /** Sigmoid 动态天平当前读数（设置页/数据模型 tab 展示；开关默认关，只展示不下单）。 */
+      sigmoid: {
+        /** 合成多头分数 ∈(-1,1)；样本不足为 null。 */
+        bullishScore: number | null;
+        trendBias: number | null;
+        momentum: number | null;
+        structure: number | null;
+        /** 公式 Signal（多头口径=-多头分数）；样本不足为 null。 */
+        signal: number | null;
+        /** 目标保证金权重 %（封顶运行实例仓位，无实例按 50% 基线）；样本不足为 null。 */
+        targetWeightPct: number | null;
+        /** 当前保证金权重 %（市价估算）；无持仓为 0，无法估算为 null。 */
+        currentWeightPct: number | null;
+        /** 库存偏置（当前权重-0.5）；无持仓为 null。 */
+        inventoryBias: number | null;
+        /** 口径说明（样本/封顶/粉尘判定），页面直接展示。 */
+        note: string;
       };
       kelly: Array<{
         strategyId: string;

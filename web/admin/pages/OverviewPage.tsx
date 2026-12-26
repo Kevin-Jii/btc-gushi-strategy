@@ -139,7 +139,7 @@ export class OverviewPage extends Component<OverviewPageProps, OverviewPageState
           {this.state.bottomTab === "positions" && <PositionsTable state={state} />}
           {this.state.bottomTab === "orders" && <OrdersTable state={state} limit={20} />}
           {this.state.bottomTab === "activity" && <ActivityList state={state} limit={30} />}
-          {this.state.bottomTab === "math-models" && <MathModelsPanel state={state} />}
+          {this.state.bottomTab === "math-models" && <MathModelsPanel state={state} api={api} />}
         </GlassCard>
       </div>
     );

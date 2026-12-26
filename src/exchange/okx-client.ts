@@ -1,7 +1,9 @@
 /**
  * OKX 客户端：REST 签名请求、行情/账户/下单/查单与持仓同步。
  *  * 主要 class：OkxClient。幂等口径：每单带 clOrdId，响应异常先查单对账绝不盲重试；
- *  * 平仓带 reduceOnly 且按交易所实际持仓封顶；WebSocket 见 OkxWebSocketConnector，代理见 ProxySupport。
+ *  * 平仓带 reduceOnly 且按交易所实际持仓封顶；持仓模式为净仓（posSide=net）：
+ *  * buy 开多/平空、sell 开空/平多，反手须先平后开（开仓前查反向净仓并拒绝一单反手）；
+ *  * 账户切到 long_short 双向模式前绝不发 posSide=long/short（净仓账户会拒单）。
  */
 import { createHmac } from "node:crypto";
 import WebSocket from "ws";
@@ -143,20 +145,62 @@ private static baseAsset(instId: string, quoteAsset: string): string {
     await this.privateRequest("POST", "/api/v5/account/set-leverage", { instId: symbol, ccy: this.config.quoteAsset, lever: String(leverage), mgnMode: "cross", posSide: "net" });
   }
 
-  public async marketBuy(symbol: string, quoteOrderQty: number, _leverage?: number, requestedContracts?: number): Promise<OrderFill> {
-    if (quoteOrderQty <= 0) throw new Error("Buy amount must be positive");
-    if (this.config.instrumentType === "SPOT") return this.placeMarketOrder(symbol, "buy", quoteOrderQty, "quote_ccy");
+  /** 开仓张数换算（开多/开空共用）：保证金×杠杆→名义→张数，含张数授权校验。 */
+  private async openContracts(symbol: string, quoteOrderQty: number, leverage?: number, requestedContracts?: number): Promise<number> {
     const rules = await this.getSymbolRules(symbol);
     const price = await this.getLatestPrice(symbol);
     // quoteOrderQty 语义：永续=保证金金额，名义金额=保证金×杠杆；现货=花费金额。
     const contracts = requestedContracts === undefined
-      ? Math.floor((quoteOrderQty * Math.max(_leverage ?? 1, 1) / Math.max(price, 1)) / Math.max(rules.contractValue ?? 1, 1e-12))
+      ? Math.floor((quoteOrderQty * Math.max(leverage ?? 1, 1) / Math.max(price, 1)) / Math.max(rules.contractValue ?? 1, 1e-12))
       : Math.floor(requestedContracts / Math.max(rules.quantityStep, 1e-12)) * rules.quantityStep;
-    const impliedMargin = contracts * Math.max(rules.contractValue ?? 1, 1e-12) * price / Math.max(_leverage ?? 1, 1);
+    const impliedMargin = contracts * Math.max(rules.contractValue ?? 1, 1e-12) * price / Math.max(leverage ?? 1, 1);
     if (requestedContracts !== undefined && impliedMargin > quoteOrderQty * 1.02) throw new Error(`合约张数与保证金/杠杆不匹配：${contracts} 张约需 ${impliedMargin.toFixed(4)} ${this.config.quoteAsset} 保证金，但本次仅授权 ${quoteOrderQty.toFixed(4)}`);
     if (contracts < rules.minQuantity) throw new Error(`合约张数不足最小下单量：${contracts} < ${rules.minQuantity}`);
     if (contracts > rules.maxQuantity) throw new Error(`合约张数超过交易所上限：${contracts} > ${rules.maxQuantity}`);
+    return contracts;
+  }
+
+  /** 净仓反手防护：开仓方向与现有净仓反向时拒绝（先平后开），同向已有仓也拒绝防重复加仓。 */
+  private async assertNoNetPosition(symbol: string, opening: "long" | "short"): Promise<void> {
+    const positions = await this.getPositions(symbol);
+    const existing = positions.find((item) => item.symbol === symbol && item.quantity > 0);
+    if (!existing) return;
+    if (existing.side !== opening) {
+      throw new Error(`当前有净${existing.side === "long" ? "多" : "空"}头持仓 ${existing.quantity}，反手须先平仓再开${opening === "long" ? "多" : "空"}，拒绝一单净额反手`);
+    }
+    throw new Error(`当前已有净${opening === "long" ? "多" : "空"}头持仓 ${existing.quantity}，拒绝重复开仓加仓`);
+  }
+
+  public async marketBuy(symbol: string, quoteOrderQty: number, _leverage?: number, requestedContracts?: number): Promise<OrderFill> {
+    if (quoteOrderQty <= 0) throw new Error("Buy amount must be positive");
+    if (this.config.instrumentType === "SPOT") return this.placeMarketOrder(symbol, "buy", quoteOrderQty, "quote_ccy");
+    await this.assertNoNetPosition(symbol, "long");
+    const contracts = await this.openContracts(symbol, quoteOrderQty, _leverage, requestedContracts);
     return this.placeMarketOrder(symbol, "buy", contracts, "base_ccy");
+  }
+
+  /** 市价开空：净仓模式 side=sell + posSide=net、不带 reduceOnly；有净多/净空都拒绝。 */
+  public async marketOpenShort(symbol: string, quoteOrderQty: number, leverage?: number, requestedContracts?: number): Promise<OrderFill> {
+    if (quoteOrderQty <= 0) throw new Error("开空保证金必须为正数");
+    if (this.config.instrumentType !== "SWAP") throw new Error("开空仅支持 OKX 永续合约（SWAP），现货不能做空");
+    await this.assertNoNetPosition(symbol, "short");
+    const contracts = await this.openContracts(symbol, quoteOrderQty, leverage, requestedContracts);
+    return this.placeMarketOrder(symbol, "sell", contracts, "base_ccy");
+  }
+
+  /** 市价平空：side=buy + reduceOnly，按实际空头持仓封顶，杜绝买超反手开多。 */
+  public async marketCloseShort(symbol: string, quantity: number): Promise<OrderFill> {
+    if (quantity <= 0) throw new Error("平空数量必须为正数");
+    if (this.config.instrumentType !== "SWAP") throw new Error("平空仅支持 OKX 永续合约（SWAP）");
+    const rules = await this.getSymbolRules(symbol);
+    const contractValue = Math.max(rules.contractValue ?? 1, 1e-12);
+    let contracts = Math.floor((quantity / contractValue) / Math.max(rules.quantityStep, 1e-12)) * rules.quantityStep;
+    const positions = await this.getPositions(symbol);
+    const shortQuantity = positions.find((item) => item.symbol === symbol && item.side === "short")?.quantity ?? 0;
+    const maxContracts = Math.floor((shortQuantity / contractValue) / Math.max(rules.quantityStep, 1e-12)) * rules.quantityStep;
+    contracts = Math.min(contracts, maxContracts);
+    if (contracts < rules.minQuantity) throw new Error(`无可平空头持仓或张数不足最小下单量：${contracts} < ${rules.minQuantity}`);
+    return this.placeMarketOrder(symbol, "buy", contracts, "base_ccy", true);
   }
 
   public async marketSell(symbol: string, quantity: number): Promise<OrderFill> {

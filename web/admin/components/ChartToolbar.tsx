@@ -1,6 +1,6 @@
 /**
  * ChartToolbar —— 图表上方工具栏（OKX/TradingView 式扁平小字）。
- * 职责：指标开关（MA/EMA/MACD/KDJ/RSI/VOL）、画线工具（水平线/趋势线/清除）、全屏按钮。
+ * 职责：指标开关（MA/EMA/MACD/KDJ/RSI/VOL/成交点/信号点）、画线工具（水平线/趋势线/清除）、全屏按钮。
  * 只负责展示与回调，状态由 MarketChart 持有；图标为内联 SVG，灰色小尺寸、hover 变亮。
  */
 import { Component } from "react";
@@ -10,10 +10,16 @@ import type { DrawingTool } from "./ChartDrawing.js";
 export interface IndicatorToggles {
   ma: boolean;
   ema: boolean;
+  /** 威廉分型标记（EMA+分型策略用，默认关）。 */
+  fractal: boolean;
   macd: boolean;
   kdj: boolean;
   rsi: boolean;
   vol: boolean;
+  /** 真实成交买卖点（开多/平多/开空/平空+价格）与回测交易点，默认开。 */
+  trades: boolean;
+  /** 当前策略形态信号点（圆点，与成交箭头区分，不等于下单），默认关。 */
+  signals: boolean;
 }
 
 interface ChartToolbarProps {
@@ -28,11 +34,14 @@ interface ChartToolbarProps {
 
 const INDICATORS: Array<{ key: keyof IndicatorToggles; label: string }> = [
   { key: "ma", label: "MA" },
-  { key: "ema", label: "EMA" },
+  { key: "ema", label: "EMA20/50/100" },
+  { key: "fractal", label: "分型" },
   { key: "macd", label: "MACD" },
   { key: "kdj", label: "KDJ" },
   { key: "rsi", label: "RSI" },
   { key: "vol", label: "VOL" },
+  { key: "trades", label: "成交点" },
+  { key: "signals", label: "信号点" },
 ];
 
 export class ChartToolbar extends Component<ChartToolbarProps> {

@@ -9,12 +9,14 @@ import type { AiReviewInput, AiValidation } from "../ai/ai-types.js";
 import type { LangChainAdvisor } from "../ai/langchain-advisor.js";
 
 /** 策略标识：葛氏 / MACD+KDJ / OU 均值回归。 */
-export type LiveStrategyId = "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion";
+export type LiveStrategyId = "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | "ema-fractal";
 
 export interface LiveTraderAction {
-  strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion";
+  strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | "ema-fractal";
   exchangeOrderId: string;
   side: "BUY" | "SELL";
+  /** 仓位方向：开多/平多=long，开空/平空=short（订单方向 side 与仓位方向分开记）。 */
+  positionSide?: "long" | "short";
   quantity: number;
   price: number;
   reason: string;
@@ -36,9 +38,9 @@ export interface LiveTraderStatus {
   recentCandles: Candle[];
   aiValidation: AiValidation | null;
   aiHistory: AiValidation[];
-  enabledStrategyIds: Array<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion">;
-  positionStrategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | null;
-  strategyEvaluations: Partial<Record<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", StrategyEvaluation>>;
+  enabledStrategyIds: Array<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | "ema-fractal">;
+  positionStrategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | "ema-fractal" | null;
+  strategyEvaluations: Partial<Record<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | "ema-fractal", StrategyEvaluation>>;
 }
 
 export interface LiveTraderOptions {
@@ -67,6 +69,8 @@ export interface LiveTraderOptions {
    * 某策略已平仓交易保证金收益率（升序，净盈亏/保证金）：Kelly 上限样本。
    * 由仪表盘按历史订单计算；未提供时 Kelly 样本为 0（不约束并明示）。
    */
-  getStrategyTradeReturns?: (strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion") => number[];
+  getStrategyTradeReturns?: (strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | "ema-fractal") => number[];
+  /** AI 审核用数学模型上下文（仪表盘组装，只读）；未提供时审核按无数学数据处理。 */
+  getAiMathContext?: () => unknown;
 }
 

@@ -13,6 +13,7 @@ import type { ApiClient, StrategyBacktestResult } from "../services/ApiClient.js
 import { FormatService } from "../services/FormatService.js";
 import { DashboardStateDefaults } from "../services/DashboardStateDefaults.js";
 import { MonteCarloSummaryCard } from "../math-models/MonteCarloSummaryCard.js";
+import { ChartTradeMarkers } from "../services/ChartTradeMarkers.js";
 
 interface StrategyBacktestPanelProps {
   api: ApiClient;
@@ -46,6 +47,8 @@ interface StrategyBacktestPanelState {
   kalmanFilter: boolean;
   /** 最优停止可选出场勾选：默认关，只影响本次回测对比，不进实盘。 */
   optimalStopping: boolean;
+  /** Sigmoid 天平勾选：初始跟随设置页开关，只影响本次回测。 */
+  sigmoidBalance: boolean;
   running: boolean;
   error: string | null;
   result: StrategyBacktestResult | null;
@@ -55,6 +58,7 @@ const TYPE_NAMES: Record<StrategyInstanceView["type"], string> = {
   "gushi-ma": "葛氏",
   "macd-kdj-momentum": "MACD+KDJ",
   "ou-mean-reversion": "OU 均值回归",
+  "ema-fractal": "EMA+威廉分型",
 };
 
 /**
@@ -73,6 +77,8 @@ const INTERVAL_MS: Record<string, number> = {
  * 与后端 ChartInterval.BACKTEST_SUPPORTED 同口径，非法值后端明确报错。
  */
 const BACKTEST_INTERVAL_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "5m", label: "5 分钟（5m）" },
+  { value: "15m", label: "15 分钟（15m）" },
   { value: "1h", label: "1 小时（1h）" },
   { value: "4h", label: "4 小时（4h）" },
   { value: "1d", label: "一天（1d）" },
@@ -94,6 +100,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
       mathKelly: props.settings?.kellyEnabled === true,
       mathVar: props.settings?.varEnabled === true,
       kalmanFilter: props.instance.kalmanSmoothing === true,
+      sigmoidBalance: props.settings?.sigmoidEnabled === true,
     };
   }
 
@@ -114,6 +121,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
     mathVar: false,
     kalmanFilter: false,
     optimalStopping: false,
+    sigmoidBalance: false,
     running: false,
     error: null,
     result: null,
@@ -201,6 +209,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
         mathRisk: { garchEnabled: s.mathGarch, kellyEnabled: s.mathKelly, varEnabled: s.mathVar },
         kalmanFilter: s.kalmanFilter,
         optimalStopping: s.optimalStopping,
+        sigmoidBalance: { enabled: s.sigmoidBalance },
       });
       this.setState({ result });
     } catch (error) {
@@ -246,6 +255,35 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
    * ignored 一律显示未入场/未平仓；queued 且 executed 才是实际成交；
    * queued 但未 executed 通常是最后一根信号，等待下一根开盘。
    */
+  /**
+   * 把本次回测交易点写入本地存储供 K 线图回放标记（方块样式，与真实成交箭头区分）。
+   * 只存入场/出场点与价格，不下单；币种/周期不一致时图表自动不画。
+   */
+  private markTradesOnChart(result: StrategyBacktestResult): void {
+    const points: Array<{ timestamp: number; side: "BUY" | "SELL"; label: string; price: number }> = [];
+    for (const trade of result.trades ?? []) {
+      const short = trade.positionSide === "short";
+      points.push({
+        timestamp: trade.entryTimestamp, side: short ? "SELL" : "BUY",
+        label: short ? "回测开空" : "回测开多", price: trade.entryPrice,
+      });
+      points.push({
+        timestamp: trade.exitTimestamp, side: short ? "BUY" : "SELL",
+        label: short ? "回测平空" : "回测平多", price: trade.exitPrice,
+      });
+    }
+    if (result.openPosition) {
+      const short = result.openPosition.positionSide === "short";
+      points.push({
+        timestamp: result.openPosition.entryTimestamp, side: short ? "SELL" : "BUY",
+        label: short ? "回测开空" : "回测开多", price: result.openPosition.entryPrice,
+      });
+    }
+    ChartTradeMarkers.saveBacktest({
+      symbol: result.instance.symbol, interval: result.interval, createdAt: Date.now(), points,
+    });
+  }
+
   private signalStatus(signal: StrategyBacktestResult["signals"][number]): { text: string; className: string } {
     if (signal.action === "ignored") {
       return { text: signal.side === "BUY" ? "未入场" : "未平仓", className: "is-ignored" };
@@ -383,6 +421,10 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
                   <input type="checkbox" checked={s.optimalStopping} onChange={(e) => this.setState({ optimalStopping: e.target.checked })} />
                   {" "}最优停止出场（默认关，提前止盈对比，不进实盘）
                 </label>
+                <label className="small">
+                  <input type="checkbox" checked={s.sigmoidBalance} onChange={(e) => this.setState({ sigmoidBalance: e.target.checked })} />
+                  {" "}Sigmoid 动态天平（β {DashboardStateDefaults.settings(this.props.settings).sigmoidBeta} · γ {DashboardStateDefaults.settings(this.props.settings).sigmoidGamma} · 粉尘阈值 {DashboardStateDefaults.settings(this.props.settings).sigmoidMinRebalancePct} 个百分点，参数取设置页）
+                </label>
               </div>
             </div>
           </div>
@@ -419,6 +461,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
                 <div><span>最长水下期</span><strong>{metrics ? `${metrics.maxUnderwaterDays.toFixed(0)} 天` : "--"}</strong><small>{metrics ? `${metrics.maxUnderwaterBars} 根 ${result.interval} K 线未创新高` : "暂无"}</small></div>
                 <div><span>Deflated Sharpe（尝试 {metrics?.trialCount ?? "--"} 次）</span><strong className={metrics && metrics.deflatedSharpePct > 95 ? "up" : metrics && metrics.deflatedSharpePct >= 50 ? "" : "down"}>{metrics ? `${metrics.deflatedSharpePct.toFixed(1)}% · ${metrics.deflatedSharpeVerdict}` : "--"}</strong><small>&gt;95% 可信 / 50%~95% 存疑 / &lt;50% 疑似过拟合</small></div>
                 <div><span>Kelly 建议（事后）</span><strong>{!kellySummary || kellySummary.halfKellyCapFraction === null ? "不约束" : `半 Kelly 上限 ${(kellySummary.halfKellyCapFraction * 100).toFixed(1)}%`}</strong><small>{kellySummary?.note ?? "暂无 Kelly 读数"}</small></div>
+                <div><span>Sigmoid 天平调仓</span><strong>{result.summary.sigmoidBalance?.enabled ? `${result.summary.sigmoidBalance.rebalances} 次` : "未启用"}</strong><small>{result.summary.sigmoidBalance?.enabled ? `调仓手续费 ${FormatService.amount(result.summary.sigmoidBalance.rebalanceFees)} · 减仓已实现 ${FormatService.signed(result.summary.sigmoidBalance.rebalanceRealizedPnl)}（β ${result.summary.sigmoidBalance.beta} · γ ${result.summary.sigmoidBalance.gamma} · 阈值 ${result.summary.sigmoidBalance.minRebalancePct} 个百分点）` : "勾选天平后与固定仓位基线对比"}</small></div>
                 <div><span>数学风控动作</span><strong>GARCH 降仓 {result.summary.garchScaledEntries} 次</strong><small>Kelly 拦截 {result.summary.kellyBlockedSignals} · VaR 拦截 {result.summary.varBlockedSignals}（原因见信号明细）{result.summary.kalmanFilter ? " · 卡尔曼信号平滑开" : ""}</small></div>
                 <div><span>EVT 尾部风险（只展示）</span><strong>{evtSummary === null ? "样本不足" : `99.9% 单根损失约 ${evtSummary.var999Pct.toFixed(1)}%`}</strong><small>{evtSummary === null ? "样本不足以拟合尾部，不展示假数字" : `GPD 外推 ξ=${evtSummary.shapeXi.toFixed(2)} · 99% VaR ${evtSummary.var99Pct.toFixed(1)}% · 历史最大单根损失 ${evtSummary.maxObservedLossPct.toFixed(1)}%`}</small></div>
               </div>
@@ -427,7 +470,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
 
               {result.openPosition && (
                 <div className="small muted">
-                  回测结束仍持有模拟仓位：{this.timeText(result.openPosition.entryTimestamp)} 以 {FormatService.price(result.openPosition.entryPrice)} 入场（{result.openPosition.entryReason}），
+                  回测结束仍持有模拟{result.openPosition.positionSide === "short" ? "空头" : "多头"}仓位：{this.timeText(result.openPosition.entryTimestamp)} 以 {FormatService.price(result.openPosition.entryPrice)} 入场（{result.openPosition.entryReason}），
                   浮动盈亏 {FormatService.signed(result.openPosition.unrealizedPnl)}，已按最后收盘价计入权益，未强制平仓。
                 </div>
               )}
@@ -438,7 +481,15 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
               </div>
 
               <div>
-                <div className="small muted">交易明细（{(result.trades ?? []).length} 笔）</div>
+                <div className="small muted">
+                  交易明细（{(result.trades ?? []).length} 笔）
+                  {(result.trades ?? []).length > 0 && (
+                    <button type="button" className="chart-marker-clear" onClick={() => this.markTradesOnChart(result)}>
+                      标记到 K 线图
+                    </button>
+                  )}
+                  <span> 标记后关弹窗，在首页图表看方块回测点（币种/周期一致才显示）</span>
+                </div>
                 {(result.trades ?? []).length === 0
                   ? <div className="empty">这段历史里策略没有完成任何一笔交易</div>
                   : (
@@ -446,7 +497,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
                       <table className="backtest-table">
                         <thead>
                           <tr>
-                            <th className="align-left">入场</th><th className="align-left">出场</th>
+                            <th className="align-left">方向</th><th className="align-left">入场</th><th className="align-left">出场</th>
                             <th>入场价</th><th>出场价</th><th>数量</th><th>保证金</th>
                             <th>净盈亏</th><th>收益率</th><th className="align-left">原因</th>
                           </tr>
@@ -454,6 +505,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
                         <tbody>
                           {(result.trades ?? []).map((trade, index) => (
                             <tr key={`${trade.entryTimestamp}-${index}`}>
+                              <td className="align-left"><span className={`badge ${trade.positionSide === "short" ? "down" : "up"}`}>{trade.positionSide === "short" ? "空头" : "多头"}</span></td>
                               <td className="align-left">{this.timeText(trade.entryTimestamp)}</td>
                               <td className="align-left">{this.timeText(trade.exitTimestamp)}</td>
                               <td>{FormatService.price(trade.entryPrice)}</td>

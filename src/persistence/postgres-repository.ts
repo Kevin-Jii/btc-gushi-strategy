@@ -39,10 +39,10 @@ export class PostgresRepository implements TradingPersistence {
     await this.pool.query(
       `INSERT INTO strategy_orders (
         exchange_order_id, strategy_id, strategy_name, strategy_version,
-        platform, trading_mode, symbol, candle_interval, side, quantity,
+        platform, trading_mode, symbol, candle_interval, side, position_side, quantity,
         price, reason, executed_at, entry_order_id, realized_profit,
         realized_profit_percent
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
       ON CONFLICT (platform, trading_mode, exchange_order_id) DO UPDATE SET
         quantity = EXCLUDED.quantity,
         price = EXCLUDED.price,
@@ -51,7 +51,7 @@ export class PostgresRepository implements TradingPersistence {
         realized_profit = EXCLUDED.realized_profit,
         realized_profit_percent = EXCLUDED.realized_profit_percent`,
       [order.exchangeOrderId, order.strategyId, order.strategyName, order.strategyVersion,
-        order.platform, order.mode, order.symbol, order.interval, order.side,
+        order.platform, order.mode, order.symbol, order.interval, order.side, order.positionSide ?? null,
         order.quantity, order.price, order.reason, new Date(order.executedAt),
         order.entryOrderId ?? null, order.realizedProfit ?? null,
         order.realizedProfitPercent ?? null],
@@ -114,6 +114,7 @@ export class PostgresRepository implements TradingPersistence {
       strategyName: String(row.strategy_name), strategyVersion: String(row.strategy_version),
       platform: String(row.platform), mode: String(row.trading_mode), symbol: String(row.symbol),
       interval: String(row.candle_interval), side: row.side as "BUY" | "SELL",
+      ...(row.position_side === "long" || row.position_side === "short" ? { positionSide: row.position_side } : {}),
       quantity: PostgresRepository.finiteNumber(row.quantity), price: PostgresRepository.finiteNumber(row.price), reason: String(row.reason),
       executedAt: new Date(row.executed_at).getTime(),
       ...(row.entry_order_id ? { entryOrderId: String(row.entry_order_id) } : {}),
@@ -146,7 +147,7 @@ export class PostgresRepository implements TradingPersistence {
     const result = await this.pool.query(`SELECT strategy_id,
       COALESCE(SUM(realized_profit), 0) AS realized_profit,
       COALESCE(SUM(realized_profit_percent), 0) AS realized_profit_percent,
-      COUNT(*) FILTER (WHERE side = 'SELL')::int AS completed_trades
+      COUNT(*) FILTER (WHERE realized_profit IS NOT NULL)::int AS completed_trades
       FROM strategy_orders ${filter} GROUP BY strategy_id`, values);
     return result.rows.map((row) => ({ strategyId: String(row.strategy_id),
       realizedProfit: PostgresRepository.finiteNumber(row.realized_profit),
@@ -175,6 +176,21 @@ export class PostgresRepository implements TradingPersistence {
         ouExitZ: row.ou_exit_z == null ? undefined : PostgresRepository.finiteNumber(row.ou_exit_z),
         ouMaxHalfLifeBars: row.ou_max_half_life_bars == null ? undefined : Number(row.ou_max_half_life_bars),
         kalmanSmoothing: row.kalman_smoothing === true,
+        direction: row.direction ?? undefined,
+        // 葛氏均线/阈值：旧表无列时 undefined 回退模型默认值（20/60/120/1.1/0.08/0.12）。
+        gushiFastMA: row.gushi_fast_ma == null ? undefined : Number(row.gushi_fast_ma),
+        gushiMidMA: row.gushi_mid_ma == null ? undefined : Number(row.gushi_mid_ma),
+        gushiSlowMA: row.gushi_slow_ma == null ? undefined : Number(row.gushi_slow_ma),
+        gushiVolumeMultiplier: row.gushi_volume_multiplier == null ? undefined : PostgresRepository.finiteNumber(row.gushi_volume_multiplier),
+        gushiG4BiasThreshold: row.gushi_g4_bias_threshold == null ? undefined : PostgresRepository.finiteNumber(row.gushi_g4_bias_threshold),
+        gushiG5BiasThreshold: row.gushi_g5_bias_threshold == null ? undefined : PostgresRepository.finiteNumber(row.gushi_g5_bias_threshold),
+        // EMA+分型固定止盈与 MACD+KDJ 入场条件参数：旧表无列时 undefined 回退模型默认值。
+        takeProfitPct: row.take_profit_pct == null ? undefined : PostgresRepository.finiteNumber(row.take_profit_pct),
+        macdKdjVolumeMultiplier: row.macd_kdj_volume_multiplier == null ? undefined : PostgresRepository.finiteNumber(row.macd_kdj_volume_multiplier),
+        macdKdjKdjOversold: row.macd_kdj_kdj_oversold == null ? undefined : PostgresRepository.finiteNumber(row.macd_kdj_kdj_oversold),
+        macdKdjJOversold: row.macd_kdj_j_oversold == null ? undefined : PostgresRepository.finiteNumber(row.macd_kdj_j_oversold),
+        macdKdjRequireDifPositive: row.macd_kdj_require_dif_positive == null ? undefined : row.macd_kdj_require_dif_positive === true,
+        macdKdjRequireKdjOversold: row.macd_kdj_require_kdj_oversold == null ? undefined : row.macd_kdj_require_kdj_oversold === true,
         builtin: row.builtin,
         createdAt: new Date(row.created_at).getTime(),
         updatedAt: new Date(row.updated_at).getTime(),
@@ -189,8 +205,13 @@ export class PostgresRepository implements TradingPersistence {
         id, name, strategy_type, symbol, candle_interval, enabled,
         position_fraction, leverage, stop_loss_pct, trailing_stop_pct,
         ou_lookback_bars, ou_entry_z, ou_exit_z, ou_max_half_life_bars,
-        kalman_smoothing, builtin, created_at, updated_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+        kalman_smoothing, take_profit_pct, macd_kdj_volume_multiplier,
+        macd_kdj_kdj_oversold, macd_kdj_j_oversold,
+        macd_kdj_require_dif_positive, macd_kdj_require_kdj_oversold,
+        direction, builtin, created_at, updated_at,
+        gushi_fast_ma, gushi_mid_ma, gushi_slow_ma,
+        gushi_volume_multiplier, gushi_g4_bias_threshold, gushi_g5_bias_threshold
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)
       ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name,
         strategy_type = EXCLUDED.strategy_type,
@@ -206,12 +227,30 @@ export class PostgresRepository implements TradingPersistence {
         ou_exit_z = EXCLUDED.ou_exit_z,
         ou_max_half_life_bars = EXCLUDED.ou_max_half_life_bars,
         kalman_smoothing = EXCLUDED.kalman_smoothing,
+        take_profit_pct = EXCLUDED.take_profit_pct,
+        macd_kdj_volume_multiplier = EXCLUDED.macd_kdj_volume_multiplier,
+        macd_kdj_kdj_oversold = EXCLUDED.macd_kdj_kdj_oversold,
+        macd_kdj_j_oversold = EXCLUDED.macd_kdj_j_oversold,
+        macd_kdj_require_dif_positive = EXCLUDED.macd_kdj_require_dif_positive,
+        macd_kdj_require_kdj_oversold = EXCLUDED.macd_kdj_require_kdj_oversold,
+        direction = EXCLUDED.direction,
+        gushi_fast_ma = EXCLUDED.gushi_fast_ma,
+        gushi_mid_ma = EXCLUDED.gushi_mid_ma,
+        gushi_slow_ma = EXCLUDED.gushi_slow_ma,
+        gushi_volume_multiplier = EXCLUDED.gushi_volume_multiplier,
+        gushi_g4_bias_threshold = EXCLUDED.gushi_g4_bias_threshold,
+        gushi_g5_bias_threshold = EXCLUDED.gushi_g5_bias_threshold,
         builtin = EXCLUDED.builtin,
         updated_at = EXCLUDED.updated_at`,
       [instance.id, instance.name, instance.type, instance.symbol, instance.interval, instance.enabled,
         instance.positionFraction, instance.leverage, instance.stopLossPct, instance.trailingStopPct,
         instance.ouLookbackBars, instance.ouEntryZ, instance.ouExitZ, instance.ouMaxHalfLifeBars,
-        instance.kalmanSmoothing, instance.builtin, new Date(instance.createdAt), new Date(instance.updatedAt)],
+        instance.kalmanSmoothing, instance.takeProfitPct, instance.macdKdjVolumeMultiplier,
+        instance.macdKdjKdjOversold, instance.macdKdjJOversold,
+        instance.macdKdjRequireDifPositive, instance.macdKdjRequireKdjOversold,
+        instance.direction ?? "long", instance.builtin, new Date(instance.createdAt), new Date(instance.updatedAt),
+        instance.gushiFastMA ?? 20, instance.gushiMidMA ?? 60, instance.gushiSlowMA ?? 120,
+        instance.gushiVolumeMultiplier ?? 1.1, instance.gushiG4BiasThreshold ?? 0.08, instance.gushiG5BiasThreshold ?? 0.12],
     );
   }
 

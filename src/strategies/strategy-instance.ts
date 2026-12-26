@@ -15,13 +15,17 @@
  */
 
 /** 策略类型：与执行引擎内部 id 保持一致，订单归因也按这个 id 落库。 */
-export type StrategyType = "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion";
+export type StrategyType = "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | "ema-fractal";
+
+/** 实例交易方向：long=只做多（默认，存量行为不变），short=只做空，both=多空双向。 */
+export type StrategyDirection = "long" | "short" | "both";
 
 /** 策略类型中文名，前后端共用同一口径。 */
 export const STRATEGY_TYPE_NAMES: Record<StrategyType, string> = {
   "gushi-ma": "葛氏八法则 · MA 趋势",
   "macd-kdj-momentum": "MACD + KDJ 动量策略",
   "ou-mean-reversion": "OU 均值回归 · 震荡",
+  "ema-fractal": "EMA20/50/100 + 威廉分型 · 5分钟",
 };
 
 /** 葛氏实例允许的周期（与手动交易/自动执行口径一致）。 */
@@ -30,6 +34,8 @@ export const GUSHI_INTERVALS = ["1h", "1d", "1w", "1M"] as const;
 export const MACD_KDJ_INTERVALS = ["5m", "15m"] as const;
 /** OU 均值回归允许周期：震荡打法以 4h/1d 为主，含 1h/1w 对照。 */
 export const OU_INTERVALS = ["1h", "4h", "1d", "1w"] as const;
+/** EMA+威廉分型周期：定版默认 5m，允许 15m/1h 对照（回测周期可另选）。 */
+export const EMA_FRACTAL_INTERVALS = ["5m", "15m", "1h"] as const;
 
 /** 一条策略实例的完整配置（持久化结构）。 */
 export interface StrategyInstance {
@@ -51,6 +57,8 @@ export interface StrategyInstance {
   stopLossPct: number;
   /** 移动止损回撤比例，如 0.08 = 从峰值回撤 8% 平仓。 */
   trailingStopPct: number;
+  /** 固定止盈比例：仅 EMA+分型生效且锁定 0.15；其余类型 0=不启用。 */
+  takeProfitPct: number;
   /** OU 回望窗口（根，仅 OU 类型生效）：均值/σ/半衰期估计窗口。 */
   ouLookbackBars: number;
   /** OU 入场 z 阈值（仅 OU 类型生效）：z 向下穿越 −ouEntryZ 入场。 */
@@ -75,6 +83,24 @@ export interface StrategyInstance {
    * 只平滑信号输入，不改策略规则、成交价与止损价；默认关，关时行为与现状一致。
    */
   kalmanSmoothing: boolean;
+  /**
+   * 实例交易方向：默认 long。仅 EMA+分型有做空入场规则；其余策略选
+   * short/both 也不会编造做空信号（无信号即不下空单，表单明示）。
+   * 改为 both/short 且实例启用后，空头信号才真正下单。
+   */
+  direction: StrategyDirection;
+  /** 葛氏快线周期（仅 gushi-ma 生效）：默认 20，进化实验室可调、晋升后实盘同口径。 */
+  gushiFastMA: number;
+  /** 葛氏中线周期（仅 gushi-ma 生效）：默认 60，须满足快<中<慢。 */
+  gushiMidMA: number;
+  /** 葛氏慢线周期（仅 gushi-ma 生效）：默认 120。 */
+  gushiSlowMA: number;
+  /** 葛氏量能确认倍数（仅 gushi-ma 生效）：量 > 量均线×倍数，默认 1.1。 */
+  gushiVolumeMultiplier: number;
+  /** 葛氏 G4 乖离阈值（仅 gushi-ma 生效）：默认 0.08。 */
+  gushiG4BiasThreshold: number;
+  /** 葛氏 G5 乖离阈值（仅 gushi-ma 生效）：默认 0.12。 */
+  gushiG5BiasThreshold: number;
   /** 内置默认实例不可删除（可编辑/停用），保证原有行为不回退。 */
   builtin: boolean;
   createdAt: number;
@@ -91,6 +117,8 @@ export interface StrategyInstanceInput {
   leverage: number;
   stopLossPct: number;
   trailingStopPct: number;
+  /** 固定止盈（EMA+分型锁定 0.15 由后端强制，其余类型忽略填 0）。 */
+  takeProfitPct: number;
   /** OU 参数（非 OU 类型忽略但保留默认值，表单只在 OU 类型展示）。 */
   ouLookbackBars: number;
   ouEntryZ: number;
@@ -104,6 +132,15 @@ export interface StrategyInstanceInput {
   macdKdjRequireKdjOversold: boolean;
   /** 卡尔曼信号平滑开关（全策略类型通用，默认关；旧表单缺失按关处理）。 */
   kalmanSmoothing: boolean;
+  /** 实例交易方向（旧表单/旧存储缺失按 long，只做多行为不变）。 */
+  direction: StrategyDirection;
+  /** 葛氏均线/阈值（非葛氏类型忽略但保留默认值，表单只在葛氏类型展示；旧表单缺失回退默认 20/60/120/1.1/0.08/0.12）。 */
+  gushiFastMA: number;
+  gushiMidMA: number;
+  gushiSlowMA: number;
+  gushiVolumeMultiplier: number;
+  gushiG4BiasThreshold: number;
+  gushiG5BiasThreshold: number;
 }
 
 /** 实例模型工具：默认值、校验与 id 生成集中在这里，路由层不散写判断。 */
@@ -135,6 +172,7 @@ export class StrategyInstanceModel {
         leverage: input.leverage,
         stopLossPct: input.stopLossPct,
         trailingStopPct: input.trailingStopPct,
+        takeProfitPct: 0,
         ouLookbackBars: 60,
         ouEntryZ: 2,
         ouExitZ: 0,
@@ -145,6 +183,9 @@ export class StrategyInstanceModel {
         macdKdjRequireDifPositive: true,
         macdKdjRequireKdjOversold: true,
         kalmanSmoothing: false,
+        direction: "long",
+        gushiFastMA: 20, gushiMidMA: 60, gushiSlowMA: 120,
+        gushiVolumeMultiplier: 1.1, gushiG4BiasThreshold: 0.08, gushiG5BiasThreshold: 0.12,
         builtin: true,
         createdAt: now,
         updatedAt: now,
@@ -160,6 +201,7 @@ export class StrategyInstanceModel {
         leverage: input.leverage,
         stopLossPct: input.stopLossPct,
         trailingStopPct: input.trailingStopPct,
+        takeProfitPct: 0,
         ouLookbackBars: 60,
         ouEntryZ: 2,
         ouExitZ: 0,
@@ -170,6 +212,9 @@ export class StrategyInstanceModel {
         macdKdjRequireDifPositive: true,
         macdKdjRequireKdjOversold: true,
         kalmanSmoothing: false,
+        direction: "long",
+        gushiFastMA: 20, gushiMidMA: 60, gushiSlowMA: 120,
+        gushiVolumeMultiplier: 1.1, gushiG4BiasThreshold: 0.08, gushiG5BiasThreshold: 0.12,
         builtin: true,
         createdAt: now,
         updatedAt: now,
@@ -187,6 +232,7 @@ export class StrategyInstanceModel {
         leverage: input.leverage,
         stopLossPct: input.stopLossPct,
         trailingStopPct: input.trailingStopPct,
+        takeProfitPct: 0,
         ouLookbackBars: 60,
         ouEntryZ: 2,
         ouExitZ: 0,
@@ -197,6 +243,40 @@ export class StrategyInstanceModel {
         macdKdjRequireDifPositive: true,
         macdKdjRequireKdjOversold: true,
         kalmanSmoothing: false,
+        direction: "long",
+        gushiFastMA: 20, gushiMidMA: 60, gushiSlowMA: 120,
+        gushiVolumeMultiplier: 1.1, gushiG4BiasThreshold: 0.08, gushiG5BiasThreshold: 0.12,
+        builtin: true,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        // EMA+威廉分型默认实例：定版 5m、止盈+15%/止损-10%锁定、默认停用；
+        // 方向默认只做多；改双向/只做空并启用后空头才下单（见 ema-fractal-rules.ts）。
+        id: "ema-fractal",
+        name: "EMA+威廉分型 · 默认",
+        type: "ema-fractal",
+        symbol: input.symbol,
+        interval: "5m",
+        enabled: false,
+        positionFraction: input.positionFraction,
+        leverage: input.leverage,
+        stopLossPct: 0.1,
+        trailingStopPct: 0.1,
+        takeProfitPct: 0.15,
+        ouLookbackBars: 60,
+        ouEntryZ: 2,
+        ouExitZ: 0,
+        ouMaxHalfLifeBars: 30,
+        macdKdjVolumeMultiplier: 1.2,
+        macdKdjKdjOversold: 35,
+        macdKdjJOversold: 20,
+        macdKdjRequireDifPositive: true,
+        macdKdjRequireKdjOversold: true,
+        kalmanSmoothing: false,
+        direction: "long",
+        gushiFastMA: 20, gushiMidMA: 60, gushiSlowMA: 120,
+        gushiVolumeMultiplier: 1.1, gushiG4BiasThreshold: 0.08, gushiG5BiasThreshold: 0.12,
         builtin: true,
         createdAt: now,
         updatedAt: now,
@@ -217,14 +297,14 @@ export class StrategyInstanceModel {
     const parsed = (raw ?? {}) as Record<string, unknown>;
     const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
     if (!name || name.length > 40) throw new Error("策略名称必填且不超过 40 个字");
-    const type = parsed.type === "gushi-ma" || parsed.type === "macd-kdj-momentum" || parsed.type === "ou-mean-reversion" ? parsed.type : null;
+    const type = parsed.type === "gushi-ma" || parsed.type === "macd-kdj-momentum" || parsed.type === "ou-mean-reversion" || parsed.type === "ema-fractal" ? parsed.type : null;
     if (!type) throw new Error("策略类型无效");
     const symbol = typeof parsed.symbol === "string" ? parsed.symbol.trim().toUpperCase() : "";
     if (!/^[A-Z0-9]+-[A-Z0-9]+(-SWAP)?$/.test(symbol)) throw new Error("标的格式无效，请从 OKX 币种列表选择");
     const interval = typeof parsed.interval === "string" ? parsed.interval : "";
-    const allowed: readonly string[] = type === "gushi-ma" ? GUSHI_INTERVALS : type === "ou-mean-reversion" ? OU_INTERVALS : MACD_KDJ_INTERVALS;
+    const allowed: readonly string[] = type === "gushi-ma" ? GUSHI_INTERVALS : type === "ou-mean-reversion" ? OU_INTERVALS : type === "ema-fractal" ? EMA_FRACTAL_INTERVALS : MACD_KDJ_INTERVALS;
     if (!allowed.includes(interval)) {
-      throw new Error(type === "gushi-ma" ? "葛氏策略只支持 1h / 1d / 1w / 1M 周期" : type === "ou-mean-reversion" ? "OU 均值回归只支持 1h / 4h / 1d / 1w 周期" : "MACD + KDJ 策略只支持 5m / 15m 周期");
+      throw new Error(type === "gushi-ma" ? "葛氏策略只支持 1h / 1d / 1w / 1M 周期" : type === "ou-mean-reversion" ? "OU 均值回归只支持 1h / 4h / 1d / 1w 周期" : type === "ema-fractal" ? "EMA+威廉分型只支持 5m / 15m / 1h 周期（定版默认 5m）" : "MACD + KDJ 策略只支持 5m / 15m 周期");
     }
     const positionFraction = Number(parsed.positionFraction);
     if (!Number.isFinite(positionFraction) || positionFraction <= 0 || positionFraction > 1) {
@@ -234,8 +314,13 @@ export class StrategyInstanceModel {
     if (!Number.isInteger(leverage) || leverage < 1 || leverage > 100) throw new Error("杠杆必须是 1 到 100 的整数");
     const stopLossPct = Number(parsed.stopLossPct);
     if (!Number.isFinite(stopLossPct) || stopLossPct <= 0 || stopLossPct >= 1) throw new Error("固定止损比例必须是 0 到 1 之间，如 0.08 表示 8%");
-    const trailingStopPct = Number(parsed.trailingStopPct);
+    let stopLossPctFinal = stopLossPct;
+    let trailingStopPct = Number(parsed.trailingStopPct);
     if (!Number.isFinite(trailingStopPct) || trailingStopPct <= 0 || trailingStopPct >= 1) throw new Error("移动止损比例必须是 0 到 1 之间，如 0.08 表示 8%");
+    // EMA+分型止盈+15%/止损-10% 为定版锁定值：表单锁定展示，后端强制
+    // 覆盖提交值（改了也不生效），移动止损不参与该策略出场一并锁定。
+    let takeProfitPct = 0;
+    if (type === "ema-fractal") { stopLossPctFinal = 0.1; trailingStopPct = 0.1; takeProfitPct = 0.15; }
     // OU 参数：旧存储/非 OU 表单可能缺失，缺失回退默认值；填了就严格校验不静默修正。
     const ouLookbackBars = parsed.ouLookbackBars === undefined ? 60 : Number(parsed.ouLookbackBars);
     if (!Number.isInteger(ouLookbackBars) || ouLookbackBars < 20 || ouLookbackBars > 500) {
@@ -277,11 +362,38 @@ export class StrategyInstanceModel {
       throw new Error("卡尔曼信号平滑必须是开关值");
     }
     const kalmanSmoothing = parsed.kalmanSmoothing === true;
+    // 实例方向：旧存储/旧表单缺失按 long（行为不变）；填了非法值直接报错。
+    if (parsed.direction !== undefined && parsed.direction !== "long" && parsed.direction !== "short" && parsed.direction !== "both") {
+      throw new Error("实例交易方向必须是只做多 / 只做空 / 多空双向");
+    }
+    const direction: StrategyDirection = parsed.direction === "short" || parsed.direction === "both" ? parsed.direction : "long";
+    // 葛氏均线/阈值：旧存储/非葛氏表单缺失回退全局默认（20/60/120/1.1/0.08/0.12，
+    // 与 strategy.config 默认一致，存量行为不变）；填了严格校验且快<中<慢。
+    const gushiFastMA = parsed.gushiFastMA === undefined ? 20 : Number(parsed.gushiFastMA);
+    const gushiMidMA = parsed.gushiMidMA === undefined ? 60 : Number(parsed.gushiMidMA);
+    const gushiSlowMA = parsed.gushiSlowMA === undefined ? 120 : Number(parsed.gushiSlowMA);
+    if (![gushiFastMA, gushiMidMA, gushiSlowMA].every((v) => Number.isInteger(v) && v >= 2 && v <= 500)) {
+      throw new Error("葛氏均线周期必须是 2 到 500 之间的整数（根）");
+    }
+    if (!(gushiFastMA < gushiMidMA && gushiMidMA < gushiSlowMA)) {
+      throw new Error(`葛氏均线周期必须满足快线<中线<慢线，当前 ${gushiFastMA}/${gushiMidMA}/${gushiSlowMA}`);
+    }
+    const gushiVolumeMultiplier = parsed.gushiVolumeMultiplier === undefined ? 1.1 : Number(parsed.gushiVolumeMultiplier);
+    if (!Number.isFinite(gushiVolumeMultiplier) || gushiVolumeMultiplier <= 0 || gushiVolumeMultiplier > 10) {
+      throw new Error("葛氏量能确认倍数必须在 0 到 10 之间，如 1.1");
+    }
+    const gushiG4BiasThreshold = parsed.gushiG4BiasThreshold === undefined ? 0.08 : Number(parsed.gushiG4BiasThreshold);
+    const gushiG5BiasThreshold = parsed.gushiG5BiasThreshold === undefined ? 0.12 : Number(parsed.gushiG5BiasThreshold);
+    if (!Number.isFinite(gushiG4BiasThreshold) || gushiG4BiasThreshold <= 0 || gushiG4BiasThreshold > 1
+      || !Number.isFinite(gushiG5BiasThreshold) || gushiG5BiasThreshold <= 0 || gushiG5BiasThreshold > 1) {
+      throw new Error("葛氏 G4/G5 乖离阈值必须在 0 到 1 之间，如 0.08 表示 8%");
+    }
     return {
-      name, type, symbol, interval, positionFraction, leverage, stopLossPct, trailingStopPct,
+      name, type, symbol, interval, positionFraction, leverage, stopLossPct: stopLossPctFinal, trailingStopPct, takeProfitPct,
       ouLookbackBars, ouEntryZ, ouExitZ, ouMaxHalfLifeBars,
       macdKdjVolumeMultiplier, macdKdjKdjOversold, macdKdjJOversold,
-      macdKdjRequireDifPositive, macdKdjRequireKdjOversold, kalmanSmoothing,
+      macdKdjRequireDifPositive, macdKdjRequireKdjOversold, kalmanSmoothing, direction,
+      gushiFastMA, gushiMidMA, gushiSlowMA, gushiVolumeMultiplier, gushiG4BiasThreshold, gushiG5BiasThreshold,
     };
   }
 

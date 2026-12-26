@@ -13,8 +13,14 @@
  * - 止损盘中触发、用此前峰值与上一根 ATR，不假设同根先高后低；
  * - 评价指标（夏普/信息比率/Calmar/水下期/DSR）后端计算；数学风控
  *   （GARCH 只降不升/Kelly 半 Kelly 上限/VaR 预检）可选启用，与实盘同一函数；
- * - 只模拟、绝不下真实单；不计资金费率与维持保证金，爆仓价用
- *   入场价 × (1 - 1/杠杆) 近似并在结果中标注。
+ * - 只模拟、绝不下真实单；不计资金费率（多空都不计，方向性资金费未建模）
+ *   与维持保证金，爆仓价多头入场×(1-1/杠杆)、空头入场×(1+1/杠杆) 近似并标注。
+ * - 做空镜像：实例 direction=both/short 且策略有做空规则（EMA+分型）才开空；
+ *   盈亏 (入-出)×量，滑点开空向下/平空向上，手续费同率按名义计。
+ * - Sigmoid 动态天平（可选，默认关）：与实盘同一 SigmoidBalanceLayer，
+ *   入场目标权重封顶实例仓位后再经 GARCH/Kelly/VaR；持仓中收盘判定、
+ *   突破楔形粉尘阈值才排队下一根开盘调仓（加/减仓都计手续费与滑点，
+ *   减仓已实现盈亏单独统计、不冒充平仓交易污染 Kelly 样本）。
  */
 import { parse } from "csv-parse/sync";
 import { createStrategyConfig, type StrategyConfig } from "../config/strategy.config.js";
@@ -22,13 +28,15 @@ import type { Candle, Position } from "../data/types.js";
 import { LiveStrategyEvaluator } from "../live/live-strategy-evaluator.js";
 import { evaluateRiskExit, RiskManager } from "../risk/risk-manager.js";
 import { defaultMacdKdjConfig } from "../strategies/macd-kdj/macd-kdj-config.js";
+import { EmaFractalRules } from "../strategies/ema-fractal/ema-fractal-rules.js";
 import type { StrategyInstance } from "../strategies/strategy-instance.js";
 import { PerformanceCalculator } from "./performance.js";
 import {
   BacktestMetrics, EntrySizer, EvtTailRisk, KellySizer, MonteCarloResampler,
-  OptimalStoppingExit, defaultOptimalStoppingConfig,
+  OptimalStoppingExit, SigmoidBalanceLayer, defaultOptimalStoppingConfig,
+  defaultSigmoidBalanceSettings,
   type BacktestRiskMetrics, type EvtEstimate, type KellyEstimate, type MathRiskSettings,
-  type MonteCarloRobustness,
+  type MonteCarloRobustness, type SigmoidBalanceSettings,
 } from "../math-models/index.js";
 
 /** 回测可调参数：初始资金与交易成本；仓位/杠杆/止损不在这里，取实例参数。 */
@@ -53,6 +61,12 @@ export interface HistoryBacktestOptions {
    */
   mathRisk?: Partial<MathRiskSettings>;
   /**
+   * Sigmoid 动态天平仓位层（第二阶段）：未传/关时结果与加本功能前完全一致；
+   * 开=入场权重由天平目标（封顶实例仓位）决定、持仓中楔形突破调仓，
+   * 与实盘同一函数、只用信号根及之前的收盘价。
+   */
+  sigmoidBalance?: Partial<SigmoidBalanceSettings>;
+  /**
    * 卡尔曼信号平滑（数学模型预处理层，策略无关）：开=本实例信号输入先经
    * 卡尔曼平滑再喂策略（葛氏/MACD+KDJ/OU 通用），成交/止损仍用真实价；
    * 默认关，与加本功能前结果完全一致。用于回测对比 MA 口径，不改葛氏规则。
@@ -66,10 +80,18 @@ export interface HistoryBacktestOptions {
   optimalStopping?: boolean;
   /** 蒙特卡洛重采样路径数（稳健性分布），默认 1000，范围 10~20000。 */
   monteCarloPaths?: number;
+  /**
+   * 轻量模式（进化实验室批量评估专用）：跳过 EVT/蒙特卡洛/Kelly 事后估计，
+   * 只保留收益/回撤/交易数与夏普/DSR 等核心指标，单次评估快一个量级；
+   * 信号与成交口径与完整模式完全一致。默认关，关时结果与此前完全一致。
+   */
+  lightweight?: boolean;
 }
 
 /** 一笔已平仓模拟交易。returnPct 为净盈亏 / 保证金。 */
 export interface HistoryBacktestTrade {
+  /** 仓位方向：long=多头，short=空头。 */
+  positionSide: "long" | "short";
   entryTimestamp: number;
   exitTimestamp: number;
   entryPrice: number;
@@ -103,6 +125,7 @@ export interface HistoryBacktestSignal {
 
 /** 回测结束时仍持有的模拟仓位（不强制平仓，按最后收盘价盯市）。 */
 export interface HistoryBacktestOpenPosition {
+  positionSide: "long" | "short";
   entryTimestamp: number;
   entryPrice: number;
   quantity: number;
@@ -122,6 +145,7 @@ export interface HistoryBacktestResult {
     leverage: number;
     stopLossPct: number;
     trailingStopPct: number;
+    takeProfitPct: number;
     ouLookbackBars: number;
     ouEntryZ: number;
     ouExitZ: number;
@@ -133,6 +157,15 @@ export interface HistoryBacktestResult {
     macdKdjRequireKdjOversold: boolean;
     /** 实例的卡尔曼信号平滑开关（回测弹窗可临时覆盖，见 summary.kalmanFilter）。 */
     kalmanSmoothing: boolean;
+    /** 实例交易方向（回测按此决定是否开空；默认 long 与存量一致）。 */
+    direction: "long" | "short" | "both";
+    /** 葛氏均线/阈值（实例级，进化晋升后回测与实盘同口径）。 */
+    gushiFastMA: number;
+    gushiMidMA: number;
+    gushiSlowMA: number;
+    gushiVolumeMultiplier: number;
+    gushiG4BiasThreshold: number;
+    gushiG5BiasThreshold: number;
   };
   source: "okx" | "csv";
   /** 本次回测实际使用的 K 线周期；与 instance.interval（实盘周期）可不同。 */
@@ -183,12 +216,17 @@ export interface HistoryBacktestResult {
     monteCarlo: MonteCarloRobustness | null;
     /** 最优停止出场：是否启用与实际触发次数（默认关、触发 0）。 */
     optimalStopping: { enabled: boolean; exits: number };
+    /** Sigmoid 天平：参数、实际调仓次数/手续费/减仓已实现盈亏（默认关、全 0）。 */
+    sigmoidBalance: {
+      enabled: boolean; beta: number; gamma: number; minRebalancePct: number;
+      rebalances: number; rebalanceFees: number; rebalanceRealizedPnl: number;
+    };
   };
   openPosition: HistoryBacktestOpenPosition | null;
   /** 最后一根已收盘 K 线的结论：现在严格按策略有没有可下单信号。 */
   latest: {
     canOrder: boolean;
-    action: "buy-next-open" | "sell-next-open" | "hold-position" | "none";
+    action: "buy-next-open" | "sell-next-open" | "short-next-open" | "hold-position" | "none";
     signal: string | null;
     reason: string;
     at: number;
@@ -199,6 +237,7 @@ export interface HistoryBacktestResult {
 }
 
 interface SimulatedPosition {
+  side: "long" | "short";
   entryPrice: number;
   quantity: number;
   margin: number;
@@ -340,7 +379,7 @@ export class HistoryBacktestEngine {
   /** 校验并归一化回测参数；非法值抛中文错误，不静默修正。 */
   private static normalizeOptions(options: HistoryBacktestOptions): {
     initialCapital: number; feeRate: number; slippageRate: number;
-    trialCount: number; mathRisk: MathRiskSettings;
+    trialCount: number; mathRisk: MathRiskSettings; sigmoid: SigmoidBalanceSettings;
   } {
     const initialCapital = options.initialCapital ?? 10_000;
     const feeRate = options.feeRate ?? 0.0005;
@@ -367,7 +406,17 @@ export class HistoryBacktestEngine {
     for (const bars of [mathRisk.garchLookbackBars, mathRisk.varLookbackBars]) {
       if (!Number.isInteger(bars) || bars < 50 || bars > 1000) throw new Error("数学风控回看根数必须是 50 到 1000 之间的整数");
     }
-    return { initialCapital, feeRate, slippageRate, trialCount, mathRisk };
+    // 天平参数范围与设置页同一口径，非法直接报错不静默修正。
+    const sigmoid: SigmoidBalanceSettings = {
+      enabled: options.sigmoidBalance?.enabled ?? defaultSigmoidBalanceSettings.enabled,
+      beta: options.sigmoidBalance?.beta ?? defaultSigmoidBalanceSettings.beta,
+      gamma: options.sigmoidBalance?.gamma ?? defaultSigmoidBalanceSettings.gamma,
+      minRebalancePct: options.sigmoidBalance?.minRebalancePct ?? defaultSigmoidBalanceSettings.minRebalancePct,
+    };
+    if (!(sigmoid.beta >= 0 && sigmoid.beta <= 8)) throw new Error("天平 β 激进系数必须在 0 到 8 之间");
+    if (!(sigmoid.gamma >= 0 && sigmoid.gamma <= 8)) throw new Error("天平 γ 库存偏置系数必须在 0 到 8 之间");
+    if (!(sigmoid.minRebalancePct >= 0.5 && sigmoid.minRebalancePct <= 30)) throw new Error("天平最小调仓阈值必须在 0.5 到 30 个百分点之间");
+    return { initialCapital, feeRate, slippageRate, trialCount, mathRisk, sigmoid };
   }
 
   /**
@@ -384,7 +433,7 @@ export class HistoryBacktestEngine {
     if (candles.length < 130) {
       throw new Error(`历史数据只有 ${candles.length} 根，至少需要 130 根 K 线才能完成指标预热（MA120）`);
     }
-    const { initialCapital, feeRate, slippageRate, trialCount, mathRisk } = HistoryBacktestEngine.normalizeOptions(options);
+    const { initialCapital, feeRate, slippageRate, trialCount, mathRisk, sigmoid } = HistoryBacktestEngine.normalizeOptions(options);
     // 回测周期：默认实例实盘周期，用户可在弹窗改选 4h/1d/1w 等；
     // 策略评估只认喂进来的 K 线粒度，周期差异只体现在数据与结果标注。
     const backtestInterval = options.interval ?? instance.interval;
@@ -393,6 +442,14 @@ export class HistoryBacktestEngine {
       targetPercent: instance.positionFraction,
       stopLossPct: instance.stopLossPct,
       trailingStopPct: instance.trailingStopPct,
+      // 葛氏均线/阈值取实例值（默认 20/60/120/1.1/0.08/0.12 与全局一致）：
+      // 进化挑战者晋升成实例后，回测与实盘评估同一组参数，不另写口径。
+      fastMA: instance.gushiFastMA ?? 20,
+      midMA: instance.gushiMidMA ?? 60,
+      slowMA: instance.gushiSlowMA ?? 120,
+      volumeMultiplier: instance.gushiVolumeMultiplier ?? 1.1,
+      g4BiasThreshold: instance.gushiG4BiasThreshold ?? 0.08,
+      g5BiasThreshold: instance.gushiG5BiasThreshold ?? 0.12,
     });
     const evaluator = new LiveStrategyEvaluator(config);
     // 卡尔曼信号平滑：回测开始前按本实例类型定版开关，逐根同口径；
@@ -403,8 +460,13 @@ export class HistoryBacktestEngine {
     let cash = initialCapital;
     let position: SimulatedPosition | null = null;
     /** 排队入场信号 + 信号根算好的定仓比例（数学风控在信号根评估，防未来数据）。 */
-    let pendingEntry: { reason: string; marginFraction: number } | null = null;
+    let pendingEntry: { reason: string; marginFraction: number; side: "long" | "short" } | null = null;
     let pendingExit: string | null = null;
+    /** 排队调仓（天平）：信号根算好的目标权重，下一根开盘执行。 */
+    let pendingRebalance: { targetWeight: number; reason: string } | null = null;
+    let sigmoidRebalances = 0;
+    let sigmoidRebalanceFees = 0;
+    let sigmoidRebalanceRealizedPnl = 0;
     /** 排队信号对象引用：下一根实际成交后回填 executed，展示层据此区分已入场/待入场。 */
     let pendingEntrySignal: HistoryBacktestSignal | null = null;
     let pendingExitSignal: HistoryBacktestSignal | null = null;
@@ -428,12 +490,13 @@ export class HistoryBacktestEngine {
       if (!position) return;
       const safeExit = Math.max(0, exitPrice);
       const exitFee = position.quantity * safeExit * feeRate;
-      const grossPnl = position.quantity * (safeExit - position.entryPrice);
+      const grossPnl = (position.side === "short" ? -1 : 1) * position.quantity * (safeExit - position.entryPrice);
       const fees = position.entryFee + exitFee;
       const netPnl = grossPnl - fees;
       cash += position.margin + netPnl;
       if (cash < 0) cash = 0;
       trades.push({
+        positionSide: position.side,
         entryTimestamp: position.entryTimestamp,
         exitTimestamp: candles[barIndex]?.timestamp ?? position.entryTimestamp,
         entryPrice: position.entryPrice,
@@ -451,19 +514,79 @@ export class HistoryBacktestEngine {
       riskManager.registerExit(barIndex);
     };
 
+    /**
+     * 入场基数权重：天平关=实例固定仓位（原口径）；开=天平目标封顶实例上限，
+     * 再交给 EntrySizer 做 GARCH 缩放/Kelly 取小/VaR 预检（叠加顺序定版）。
+     * 只用信号根（含）之前的收盘价，与实盘同一函数。
+     */
+    const entryBaseWeight = (side: "long" | "short", barIndex: number): { fraction: number; note: string | null } => {
+      if (!sigmoid.enabled) return { fraction: instance.positionFraction, note: null };
+      const decision = SigmoidBalanceLayer.evaluate({
+        closes: allCloses.slice(Math.max(0, barIndex + 1 - 1000), barIndex + 1),
+        side, currentWeight: 0, instanceCap: instance.positionFraction, settings: sigmoid, holding: false,
+      });
+      return { fraction: decision.targetWeight, note: decision.note };
+    };
+
     for (let index = 0; index < candles.length; index += 1) {
       const candle = candles[index];
       if (!candle) continue;
 
       // 1) 上一根收盘信号在本根开盘成交（含滑点），与信号评估严格错开一根。
       if (position && pendingExit) {
-        closePosition(index, candle.open * (1 - slippageRate), pendingExit);
+        // 平多卖出滑点向下、平空买入滑点向上（都对持仓不利）。
+        closePosition(index, candle.open * (position.side === "short" ? 1 + slippageRate : 1 - slippageRate), pendingExit);
         if (pendingExitSignal) pendingExitSignal.executed = true;
         pendingExit = null;
         pendingExitSignal = null;
       }
+      if (position && pendingRebalance && !pendingExit) {
+        // 天平调仓在开盘执行：加仓滑点不利方向、减仓同理，手续费按调仓名义计。
+        // 目标保证金按开盘权益算（现金+保证金+未实现-已付入场费），不超总资金。
+        const direction = position.side === "short" ? -1 : 1;
+        const equityAtOpen = cash + position.margin
+          + direction * position.quantity * (candle.open - position.entryPrice) - position.entryFee;
+        const targetMargin = Math.min(pendingRebalance.targetWeight * Math.max(0, equityAtOpen), cash + position.margin);
+        const deltaMargin = targetMargin - position.margin;
+        if (deltaMargin > 1e-9 && cash >= deltaMargin) {
+          const fillPrice = candle.open * (position.side === "short" ? 1 - slippageRate : 1 + slippageRate);
+          const notionalDelta = deltaMargin * instance.leverage;
+          const quantityDelta = fillPrice > 0 ? notionalDelta / fillPrice : 0;
+          if (quantityDelta > 0) {
+            const fee = notionalDelta * feeRate;
+            position.entryPrice = (position.entryPrice * position.quantity + fillPrice * quantityDelta)
+              / (position.quantity + quantityDelta);
+            position.quantity += quantityDelta;
+            position.margin += deltaMargin;
+            position.notional = position.margin * instance.leverage;
+            position.entryFee += fee;
+            cash -= deltaMargin;
+            sigmoidRebalances += 1;
+            sigmoidRebalanceFees += fee;
+          }
+        } else if (deltaMargin < -1e-9) {
+          const fillPrice = candle.open * (position.side === "short" ? 1 + slippageRate : 1 - slippageRate);
+          const fraction = Math.min(0.999, -deltaMargin / position.margin);
+          const reduceMargin = position.margin * fraction;
+          const quantityReduce = position.quantity * fraction;
+          const exitFee = quantityReduce * fillPrice * feeRate;
+          const entryFeePart = position.entryFee * fraction;
+          const realized = direction * quantityReduce * (fillPrice - position.entryPrice) - exitFee - entryFeePart;
+          cash += reduceMargin + realized;
+          if (cash < 0) cash = 0;
+          position.margin -= reduceMargin;
+          position.quantity -= quantityReduce;
+          position.notional = position.margin * instance.leverage;
+          position.entryFee -= entryFeePart;
+          sigmoidRebalances += 1;
+          sigmoidRebalanceFees += exitFee;
+          sigmoidRebalanceRealizedPnl += realized;
+        }
+        pendingRebalance = null;
+      }
       if (!position && pendingEntry) {
-        const entryPrice = candle.open * (1 + slippageRate);
+        // 开多买入滑点向上、开空卖出滑点向下。
+        const entryPrice = candle.open * (pendingEntry.side === "short" ? 1 - slippageRate : 1 + slippageRate);
         const margin = cash * pendingEntry.marginFraction;
         const notional = margin * instance.leverage;
         if (entryPrice > 0 && margin > 0) {
@@ -471,6 +594,7 @@ export class HistoryBacktestEngine {
           const entryFee = notional * feeRate;
           cash -= margin;
           position = {
+            side: pendingEntry.side,
             entryPrice,
             quantity,
             margin,
@@ -491,29 +615,36 @@ export class HistoryBacktestEngine {
         pendingEntrySignal = null;
       }
 
-      // 2) 盘中止损/爆仓：峰值与 ATR 都只用本根之前已知的数据。
+      // 2) 盘中止损/止盈/爆仓：有利极值与 ATR 都只用本根之前已知的数据。
       if (position) {
+        const isShort = position.side === "short";
+        // 爆仓近似镜像：多头跌破入场×(1-1/杠杆)，空头涨破入场×(1+1/杠杆)；
+        // 未计维持保证金与资金费，实际强平可能更早。
         const liquidationPrice = instance.leverage > 1
-          ? position.entryPrice * (1 - 1 / instance.leverage)
+          ? position.entryPrice * (isShort ? 1 + 1 / instance.leverage : 1 - 1 / instance.leverage)
           : 0;
-        let stopPrice: number | null = null;
-        let stopReason = "";
-        if (instance.type === "macd-kdj-momentum") {
+        let exitFill: number | null = null;
+        let exitReason = "";
+        if (instance.type === "ema-fractal") {
+          // EMA+分型锁定出场多空镜像：止盈15%/止损10%盘中触发、同根双触先止损，
+          // 与实盘同一 checkExit；不走移动止损。触发价已含跳空口径。
+          const emaExit = EmaFractalRules.checkExit(candle, position.entryPrice, position.side);
+          if (emaExit) { exitFill = emaExit.price; exitReason = emaExit.reason; }
+        } else if (instance.type === "macd-kdj-momentum") {
+          // MACD+KDJ 无做空规则，持仓恒多头，ATR 止损口径不变。
           if (previousAtr !== null && previousAtr > 0) {
             const hardStop = position.entryPrice - previousAtr * defaultMacdKdjConfig.atrStopMultiplier;
             const activated = position.peakPrice >= position.entryPrice * (1 + config.trailingActivationProfit);
             const trailingStop = position.peakPrice - previousAtr * defaultMacdKdjConfig.atrTrailingMultiplier;
-            if (activated && trailingStop > hardStop) {
-              stopPrice = trailingStop;
-              stopReason = "MACD-KDJ ATR 移动止损";
-            } else {
-              stopPrice = hardStop;
-              stopReason = "MACD-KDJ ATR 固定止损";
+            const stopPrice = activated && trailingStop > hardStop ? trailingStop : hardStop;
+            if (candle.low <= stopPrice) {
+              exitFill = Math.min(candle.open, stopPrice);
+              exitReason = activated && trailingStop > hardStop ? "MACD-KDJ ATR 移动止损" : "MACD-KDJ ATR 固定止损";
             }
           }
         } else {
           const positionLike: Position = {
-            side: "long",
+            side: position.side,
             entryPrice: position.entryPrice,
             quantity: position.quantity,
             entryTimestamp: position.entryTimestamp,
@@ -522,25 +653,29 @@ export class HistoryBacktestEngine {
           };
           const riskExit = evaluateRiskExit(candle, positionLike, config);
           if (riskExit) {
-            stopPrice = riskExit.price;
-            stopReason = riskExit.reason === "trailing-stop" ? "移动止损" : "固定止损";
+            exitFill = riskExit.price;
+            exitReason = riskExit.reason === "trailing-stop" ? "移动止损" : "固定止损";
           }
         }
-        if (liquidationPrice > 0 && (stopPrice === null || liquidationPrice > stopPrice)) {
-          if (candle.low <= liquidationPrice) {
-            closePosition(index, Math.min(candle.open, liquidationPrice) * (1 - slippageRate), "爆仓（近似）");
-            pendingExit = null;
-            pendingExitSignal = null;
-          }
-        } else if (stopPrice !== null && candle.low <= stopPrice) {
-          const fill = instance.type === "macd-kdj-momentum"
-            ? Math.min(candle.open, stopPrice)
-            : stopPrice;
-          closePosition(index, fill * (1 - slippageRate), stopReason);
+        // 爆仓与止损谁先到：比较触发价与入场距离，近者先触发（同根保守取爆仓）。
+        const liquidationHit = liquidationPrice > 0 && (isShort ? candle.high >= liquidationPrice : candle.low <= liquidationPrice);
+        const liquidationCloser = exitFill === null
+          || Math.abs(liquidationPrice - position.entryPrice) <= Math.abs(exitFill - position.entryPrice);
+        if (liquidationHit && liquidationCloser) {
+          const fill = isShort ? Math.max(candle.open, liquidationPrice) : Math.min(candle.open, liquidationPrice);
+          closePosition(index, fill * (isShort ? 1 + slippageRate : 1 - slippageRate), "爆仓（近似）");
+          pendingExit = null;
+          pendingExitSignal = null;
+        } else if (exitFill !== null) {
+          closePosition(index, exitFill * (isShort ? 1 + slippageRate : 1 - slippageRate), exitReason);
           pendingExit = null;
           pendingExitSignal = null;
         }
-        if (position) position.peakPrice = Math.max(position.peakPrice, candle.high);
+        if (position) {
+          position.peakPrice = position.side === "short"
+            ? Math.min(position.peakPrice, candle.low)
+            : Math.max(position.peakPrice, candle.high);
+        }
       }
 
       // 3) 收盘评估：只喂到本根为止的历史，信号排队下一根开盘执行。
@@ -573,13 +708,15 @@ export class HistoryBacktestEngine {
       }
       const buy = evaluation?.signal.buy ?? null;
       const sell = evaluation?.signal.sell ?? null;
+      const shortEntry = evaluation?.signal.shortEntry ?? null;
+      const instanceDirection = instance.direction ?? "long";
       latestBuy = buy;
       latestSell = sell;
       latestEntrySignal = evaluation?.entrySignal ?? false;
       latestTrendFilter = evaluation?.trendFilter ?? null;
 
       if (sell) {
-        if (position && !pendingExit) {
+        if (position?.side === "long" && !pendingExit) {
           pendingExit = sell;
           pendingExitSignal = {
             timestamp: candle.timestamp, side: "SELL", signal: sell,
@@ -591,8 +728,65 @@ export class HistoryBacktestEngine {
           signals.push({
             timestamp: candle.timestamp, side: "SELL", signal: sell,
             action: "ignored", executed: false,
-            reason: position ? "已在等待平仓，本次卖出形态不重复执行" : "无持仓，卖出形态未平仓", price: candle.close,
+            reason: position?.side === "short" ? "当前空头持仓，卖出形态不平空（空头出场走止盈/止损）" : position ? "已在等待平仓，本次卖出形态不重复执行" : "无持仓，卖出形态未平仓", price: candle.close,
           });
+        }
+      }
+      // 做空入场（目前仅 EMA+分型有规则）：实例方向 both/short 才排队开空；
+      // 只做多时记录明细不下单。持仓期间反向信号忽略，出场后才开反向。
+      if (shortEntry) {
+        if (instanceDirection === "long") {
+          signals.push({
+            timestamp: candle.timestamp, side: "SELL", signal: shortEntry,
+            action: "ignored", executed: false,
+            reason: "实例方向为只做多，做空信号不下单（改双向/只做空后回测才开空）", price: candle.close,
+          });
+        } else if (position?.side === "long") {
+          signals.push({
+            timestamp: candle.timestamp, side: "SELL", signal: shortEntry,
+            action: "ignored", executed: false,
+            reason: "持多期间做空信号忽略：出场只走止盈/止损，平仓后才开空（反手先平后开）", price: candle.close,
+          });
+        } else if (position || pendingEntry) {
+          signals.push({
+            timestamp: candle.timestamp, side: "SELL", signal: shortEntry,
+            action: "ignored", executed: false,
+            reason: position ? "已有空头持仓，做空信号未重复入场" : "已在等待下一根开盘入场，不重复下单", price: candle.close,
+          });
+        } else if (!riskManager.canEnter(index, config.cooldownBars)) {
+          signals.push({
+            timestamp: candle.timestamp, side: "SELL", signal: shortEntry,
+            action: "ignored", executed: false, reason: `平仓冷却期（${config.cooldownBars} 根）未结束，未开空`, price: candle.close,
+          });
+        } else {
+          const baseWeight = entryBaseWeight("short", index);
+          const plan = EntrySizer.plan({
+            settings: mathRisk,
+            instanceFraction: baseWeight.fraction,
+            leverage: instance.leverage,
+            interval: backtestInterval,
+            closes: allCloses.slice(Math.max(0, index + 1 - 1000), index + 1),
+            tradeReturns: trades.map((trade) => trade.returnPct / 100),
+          });
+          if (!plan.allowed) {
+            if (plan.blockReason?.startsWith("VaR")) varBlockedSignals += 1;
+            else kellyBlockedSignals += 1;
+            signals.push({
+              timestamp: candle.timestamp, side: "SELL", signal: shortEntry,
+              action: "ignored", executed: false,
+              reason: plan.blockReason ?? "数学风控拦截，未开空", price: candle.close,
+            });
+          } else {
+            if (plan.garchScale < 1) garchScaledEntries += 1;
+            pendingEntry = { reason: shortEntry, marginFraction: plan.marginFraction, side: "short" };
+            pendingEntrySignal = {
+              timestamp: candle.timestamp, side: "SELL", signal: shortEntry,
+              action: "queued-entry", executed: false,
+              reason: ["做空入场条件全部成立，下一根开盘开空", ...(baseWeight.note ? [baseWeight.note] : []), ...plan.notes].join("；"),
+              price: candle.close,
+            };
+            signals.push(pendingEntrySignal);
+          }
         }
       }
       // 最优停止可选出场（默认关）：收盘评估、下一根开盘平仓，与卖出信号同口径；
@@ -616,7 +810,18 @@ export class HistoryBacktestEngine {
         }
       }
       if (buy) {
-        if (position) {
+        if (instanceDirection === "short") {
+          signals.push({
+            timestamp: candle.timestamp, side: "BUY", signal: buy,
+            action: "ignored", executed: false, reason: "实例方向为只做空，多头信号不下单", price: candle.close,
+          });
+        } else if (position?.side === "short" && latestEntrySignal) {
+          signals.push({
+            timestamp: candle.timestamp, side: "BUY", signal: buy,
+            action: "ignored", executed: false,
+            reason: "持空期间做多信号忽略：出场只走止盈/止损，平仓后才开多（反手先平后开）", price: candle.close,
+          });
+        } else if (position) {
           signals.push({
             timestamp: candle.timestamp, side: "BUY", signal: buy,
             action: "ignored", executed: false, reason: "已有持仓，买入形态未重复入场", price: candle.close,
@@ -627,7 +832,7 @@ export class HistoryBacktestEngine {
             timestamp: candle.timestamp, side: "BUY", signal: buy,
             action: "ignored", executed: false,
             reason: latestTrendFilter === false
-              ? (instance.type === "ou-mean-reversion" ? "OU 半衰期过滤未通过（非均值回归行情），未买入" : "趋势过滤未通过，未买入")
+              ? (instance.type === "ou-mean-reversion" ? "OU 半衰期过滤未通过（非均值回归行情），未买入" : instance.type === "ema-fractal" ? "EMA 未完美多头排列或价格在 EMA100 下方，未买入" : "趋势过滤未通过，未买入")
               : "入场条件未全部满足，未买入",
             price: candle.close,
           });
@@ -644,9 +849,10 @@ export class HistoryBacktestEngine {
         } else {
           // 数学风控定仓/预检：只用信号根（含）之前的收盘价与已平仓交易，
           // 与实盘收盘信号立即下单同一口径；拦截/降仓原因写进信号明细。
+          const baseWeight = entryBaseWeight("long", index);
           const plan = EntrySizer.plan({
             settings: mathRisk,
-            instanceFraction: instance.positionFraction,
+            instanceFraction: baseWeight.fraction,
             leverage: instance.leverage,
             interval: backtestInterval,
             closes: allCloses.slice(Math.max(0, index + 1 - 1000), index + 1),
@@ -662,11 +868,11 @@ export class HistoryBacktestEngine {
             });
           } else {
             if (plan.garchScale < 1) garchScaledEntries += 1;
-            pendingEntry = { reason: buy, marginFraction: plan.marginFraction };
+            pendingEntry = { reason: buy, marginFraction: plan.marginFraction, side: "long" };
             pendingEntrySignal = {
               timestamp: candle.timestamp, side: "BUY", signal: buy,
               action: "queued-entry", executed: false,
-              reason: ["买入形态与入场条件全部成立，下一根开盘买入", ...plan.notes].join("；"),
+              reason: ["买入形态与入场条件全部成立，下一根开盘买入", ...(baseWeight.note ? [baseWeight.note] : []), ...plan.notes].join("；"),
               price: candle.close,
             };
             signals.push(pendingEntrySignal);
@@ -674,8 +880,25 @@ export class HistoryBacktestEngine {
         }
       }
 
+      // 天平持仓调仓判定（收盘评估、下一根开盘执行）：当前权重=保证金/权益，
+      // 突破楔形粉尘阈值才排队；已排队平仓时不调仓（出场优先）。
+      if (sigmoid.enabled && position && !pendingExit && !pendingRebalance) {
+        const equityAtClose = cash + position.margin
+          + (position.side === "short" ? -1 : 1) * position.quantity * (candle.close - position.entryPrice)
+          - position.entryFee;
+        const decision = SigmoidBalanceLayer.evaluate({
+          closes: allCloses.slice(Math.max(0, index + 1 - 1000), index + 1),
+          side: position.side,
+          currentWeight: equityAtClose > 0 ? position.margin / equityAtClose : 0,
+          instanceCap: instance.positionFraction, settings: sigmoid, holding: true,
+        });
+        if (decision.shouldRebalance) {
+          pendingRebalance = { targetWeight: decision.targetWeight, reason: decision.note };
+        }
+      }
+
       const unrealized = position
-        ? position.quantity * (candle.close - position.entryPrice) - position.entryFee
+        ? (position.side === "short" ? -1 : 1) * position.quantity * (candle.close - position.entryPrice) - position.entryFee
         : 0;
       equity.push({
         timestamp: candle.timestamp,
@@ -705,11 +928,12 @@ export class HistoryBacktestEngine {
 
     const openPosition: HistoryBacktestOpenPosition | null = position
       ? {
+          positionSide: position.side,
           entryTimestamp: position.entryTimestamp,
           entryPrice: position.entryPrice,
           quantity: position.quantity,
           margin: position.margin,
-          unrealizedPnl: position.quantity * (lastCandle.close - position.entryPrice) - position.entryFee,
+          unrealizedPnl: (position.side === "short" ? -1 : 1) * position.quantity * (lastCandle.close - position.entryPrice) - position.entryFee,
           entryReason: position.entryReason,
         }
       : null;
@@ -717,8 +941,8 @@ export class HistoryBacktestEngine {
     // 最后一根结论：pending 信号就是「现在严格按策略可下单」的依据。
     const latest: HistoryBacktestResult["latest"] = pendingEntry
       ? {
-          canOrder: true, action: "buy-next-open", signal: pendingEntry.reason,
-          reason: `最后一根已收盘 K 线出现入场信号 ${pendingEntry.reason} 且入场条件全部满足，严格按策略可在下一根开盘买入（保证金 = 可用资金 × ${(pendingEntry.marginFraction * 100).toFixed(1)}%，杠杆 ${instance.leverage}x）`,
+          canOrder: true, action: pendingEntry.side === "short" ? "short-next-open" : "buy-next-open", signal: pendingEntry.reason,
+          reason: `最后一根已收盘 K 线出现${pendingEntry.side === "short" ? "做空" : "做多"}入场信号 ${pendingEntry.reason} 且入场条件全部满足，严格按策略可在下一根开盘${pendingEntry.side === "short" ? "开空" : "买入"}（保证金 = 可用资金 × ${(pendingEntry.marginFraction * 100).toFixed(1)}%，杠杆 ${instance.leverage}x）`,
           at: lastCandle.timestamp, price: lastCandle.close,
         }
       : pendingExit
@@ -750,11 +974,14 @@ export class HistoryBacktestEngine {
     if (instance.type === "macd-kdj-momentum") {
       warnings.push("MACD+KDJ 止损与实盘一致走 ATR 口径，实例的固定/移动止损百分比不生效；仓位比例与杠杆生效");
     }
+    if (instance.type === "ema-fractal") {
+      warnings.push(`EMA+威廉分型多空镜像：完美多头+突破上分型做多、完美空头 EMA20<EMA50<EMA100+跌破下分型做空（左右各2根确认、未越 EMA100）；本次实例方向=${instance.direction ?? "long"}（long 只做多、both 双向、short 只做空）；止盈15%/止损10%锁定，同根双触保守先止损`);
+    }
     if (instance.type === "ou-mean-reversion") {
       warnings.push(`OU 均值回归逆势入场（窗口 ${instance.ouLookbackBars} 根、z 穿越 −${instance.ouEntryZ}σ 入场、回归 −${instance.ouExitZ}σ 离场、半衰期上限 ${instance.ouMaxHalfLifeBars} 根），单边行情靠实例硬止损兜底`);
     }
     if (instance.leverage > 1) {
-      warnings.push("杠杆回测未计资金费率与维持保证金，爆仓价为近似值，实际强平可能更早");
+      warnings.push("杠杆回测未计资金费率（多空都不计，资金费方向未建模）与维持保证金，爆仓价多头入场×(1-1/杠杆)、空头入场×(1+1/杠杆) 近似，实际强平可能更早");
     }
 
     return {
@@ -768,6 +995,7 @@ export class HistoryBacktestEngine {
         leverage: instance.leverage,
         stopLossPct: instance.stopLossPct,
         trailingStopPct: instance.trailingStopPct,
+        takeProfitPct: instance.takeProfitPct ?? 0,
         ouLookbackBars: instance.ouLookbackBars,
         ouEntryZ: instance.ouEntryZ,
         ouExitZ: instance.ouExitZ,
@@ -778,6 +1006,13 @@ export class HistoryBacktestEngine {
         macdKdjRequireDifPositive: instance.macdKdjRequireDifPositive,
         macdKdjRequireKdjOversold: instance.macdKdjRequireKdjOversold,
         kalmanSmoothing: instance.kalmanSmoothing,
+        direction: instance.direction ?? "long",
+        gushiFastMA: instance.gushiFastMA ?? 20,
+        gushiMidMA: instance.gushiMidMA ?? 60,
+        gushiSlowMA: instance.gushiSlowMA ?? 120,
+        gushiVolumeMultiplier: instance.gushiVolumeMultiplier ?? 1.1,
+        gushiG4BiasThreshold: instance.gushiG4BiasThreshold ?? 0.08,
+        gushiG5BiasThreshold: instance.gushiG5BiasThreshold ?? 0.12,
       },
       source,
       interval: backtestInterval,
@@ -814,18 +1049,23 @@ export class HistoryBacktestEngine {
           maxDrawdownPct: performance.maxDrawdownPct,
           trialCount,
         }),
-        kelly: KellySizer.estimate(trades.map((trade) => trade.returnPct / 100)),
+        kelly: options.lightweight ? KellySizer.estimate([]) : KellySizer.estimate(trades.map((trade) => trade.returnPct / 100)),
         varBlockedSignals,
         kellyBlockedSignals,
         garchScaledEntries,
-        evt: EvtTailRisk.estimate(allCloses, 5000),
+        evt: options.lightweight ? null : EvtTailRisk.estimate(allCloses, 5000),
         kalmanFilter: options.kalmanFilter === true,
         // 蒙特卡洛稳健性：对本次权益曲线区块自助重采样，只展示分布不改交易。
-        monteCarlo: MonteCarloResampler.fromEquity(
+        monteCarlo: options.lightweight ? null : MonteCarloResampler.fromEquity(
           equity.map((point) => point.equity), initialCapital,
           options.monteCarloPaths === undefined ? {} : { paths: options.monteCarloPaths },
         ),
         optimalStopping: { enabled: options.optimalStopping === true, exits: optimalStoppingExits },
+        sigmoidBalance: {
+          enabled: sigmoid.enabled, beta: sigmoid.beta, gamma: sigmoid.gamma,
+          minRebalancePct: sigmoid.minRebalancePct, rebalances: sigmoidRebalances,
+          rebalanceFees: sigmoidRebalanceFees, rebalanceRealizedPnl: sigmoidRebalanceRealizedPnl,
+        },
       },
       openPosition,
       latest,
@@ -837,7 +1077,9 @@ export class HistoryBacktestEngine {
         `保证金 = 可用资金 × ${(instance.positionFraction * 100).toFixed(0)}%，名义价值 = 保证金 × ${instance.leverage}x，手续费与滑点按名义价值计`,
         instance.type === "macd-kdj-momentum"
           ? "止损与实盘一致：ATR 固定/移动止损（用上一根 ATR），盘中触发"
-          : `止损与实盘一致：固定 ${(instance.stopLossPct * 100).toFixed(1)}% / 移动回撤 ${(instance.trailingStopPct * 100).toFixed(1)}%，盘中触发、用此前峰值`,
+          : instance.type === "ema-fractal"
+            ? "出场与实盘一致：固定止盈15%/止损10%锁定（盈亏比1.5，多空镜像），盘中触发、同根双触先止损，无移动止损"
+            : `止损与实盘一致：固定 ${(instance.stopLossPct * 100).toFixed(1)}% / 移动回撤 ${(instance.trailingStopPct * 100).toFixed(1)}%，盘中触发、用此前峰值`,
         "回测结束未平仓位不强制平仓，按最后收盘价盯市计入权益",
         "评价指标：夏普/信息比率按根收益年化（无风险利率 0，信息比率基准为同期买入持有）；Calmar=年化收益/最大回撤；Deflated Sharpe 按调参尝试次数打折，>95% 可信、50%~95% 存疑、<50% 疑似过拟合",
         mathRisk.garchEnabled || mathRisk.kellyEnabled || mathRisk.varEnabled
@@ -851,6 +1093,9 @@ export class HistoryBacktestEngine {
         options.optimalStopping
           ? "最优停止出场已开启（仅回测对比）：浮盈越过 1.5σ√H 止盈边界且漂移衰竭、或动量转负时提前止盈，下一根开盘成交；硬止损仍优先，不进实盘"
           : "最优停止出场未开启（默认关）：勾选后可对比提前止盈对收益/回撤的影响，不进实盘",
+        sigmoid.enabled
+          ? `Sigmoid 动态天平已开启（β=${sigmoid.beta}、γ=${sigmoid.gamma}、粉尘阈值 ${sigmoid.minRebalancePct} 个百分点）：入场目标权重=1/(1+e^(β·Signal+γ·库存偏置)) 封顶实例仓位后再经 GARCH/Kelly/VaR，持仓中楔形突破才调仓（本轮调仓 ${sigmoidRebalances} 次、调仓手续费 ${sigmoidRebalanceFees.toFixed(2)} USDT），与实盘同一函数`
+          : "Sigmoid 动态天平未开启（默认关）：仓位为实例固定比例；开启后入场权重由天平目标决定、持仓中按楔形阈值调仓，可与固定仓位基线对比",
         "回测只模拟，不会下真实单；全局设置开关与 AI 审核不在回测内，实盘下单仍受其约束",
       ],
       warnings,

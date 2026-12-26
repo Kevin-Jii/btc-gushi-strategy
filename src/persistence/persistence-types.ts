@@ -13,6 +13,8 @@ export interface PersistedOrder {
   symbol: string;
   interval: string;
   side: "BUY" | "SELL";
+  /** 仓位方向（开多/平多=long，开空/平空=short）；旧订单缺失，reason 亦编码方向。 */
+  positionSide?: "long" | "short";
   quantity: number;
   price: number;
   reason: string;

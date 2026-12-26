@@ -46,7 +46,7 @@ function candlesFromCloses(closes: number[]): Candle[] {
     symbol: "BTC-USDT-SWAP", interval: "1d", positionFraction: 0.5,
     leverage: 3, stopLossPct: 0.08, trailingStopPct: 0.08,
   });
-  assert.equal(defaults.length, 3);
+  assert.equal(defaults.length, 4); // 葛氏/MACD+KDJ/OU/EMA+分型
   assert.ok(defaults.every((item) => !item.enabled), "默认实例全部停用");
 }
 

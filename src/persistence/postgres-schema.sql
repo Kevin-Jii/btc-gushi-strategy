@@ -97,7 +97,7 @@ CREATE INDEX IF NOT EXISTS ai_trade_outcome_strategy_time_idx ON ai_trade_outcom
 CREATE TABLE IF NOT EXISTS strategy_instances (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
-  strategy_type TEXT NOT NULL CHECK (strategy_type IN ('gushi-ma', 'macd-kdj-momentum')),
+  strategy_type TEXT NOT NULL CHECK (strategy_type IN ('gushi-ma', 'macd-kdj-momentum', 'ou-mean-reversion', 'ema-fractal')),
   symbol TEXT NOT NULL,
   candle_interval TEXT NOT NULL,
   enabled BOOLEAN NOT NULL DEFAULT FALSE,
@@ -118,14 +118,35 @@ CREATE TABLE IF NOT EXISTS app_settings (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 策略实例增列（幂等迁移，旧库启动自动补齐）：
--- OU 参数列 + 卡尔曼信号平滑实例级开关（数学模型预处理层，策略无关，默认关）；
--- 类型约束补 OU（旧约束只有葛氏/MACD+KDJ，OU 实例落 PG 会被拒）。
+-- 策略实例增列（幂等迁移，旧库启动自动补齐，initialize 每次执行本文件）：
+-- OU 参数列 + 卡尔曼信号平滑实例级开关（数学模型预处理层，策略无关，默认关）
+-- + EMA+分型固定止盈列 + MACD+KDJ 入场条件参数列（此前只在模型/文件存储，
+-- PG 保存会丢失、重启回退默认值，一并补齐）；
+-- 类型约束补齐全部现版策略类型（葛氏/MACD+KDJ/OU/EMA+分型）：旧约束缺
+-- ema-fractal 时种默认实例/新增该类型会被 PG 拒绝（violates check constraint）。
+-- 新增策略类型时必须同步这里与建表 CHECK，否则旧库启动迁移后仍会拒新类型。
 ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS ou_lookback_bars INTEGER NOT NULL DEFAULT 60;
 ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS ou_entry_z NUMERIC(10, 6) NOT NULL DEFAULT 2;
 ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS ou_exit_z NUMERIC(10, 6) NOT NULL DEFAULT 0;
 ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS ou_max_half_life_bars NUMERIC(10, 6) NOT NULL DEFAULT 30;
 ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS kalman_smoothing BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS take_profit_pct NUMERIC(10, 6) NOT NULL DEFAULT 0;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS macd_kdj_volume_multiplier NUMERIC(10, 6) NOT NULL DEFAULT 1.2;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS macd_kdj_kdj_oversold NUMERIC(10, 6) NOT NULL DEFAULT 35;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS macd_kdj_j_oversold NUMERIC(10, 6) NOT NULL DEFAULT 20;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS macd_kdj_require_dif_positive BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS macd_kdj_require_kdj_oversold BOOLEAN NOT NULL DEFAULT TRUE;
+-- 实例交易方向：默认 long（只做多，存量行为不变），both/short 启用后才下空单。
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS direction TEXT NOT NULL DEFAULT 'long';
+-- 葛氏均线/阈值实例化（进化实验室第一阶段）：默认值与全局配置一致，存量实例行为不变。
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS gushi_fast_ma INTEGER NOT NULL DEFAULT 20;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS gushi_mid_ma INTEGER NOT NULL DEFAULT 60;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS gushi_slow_ma INTEGER NOT NULL DEFAULT 120;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS gushi_volume_multiplier NUMERIC(10, 6) NOT NULL DEFAULT 1.1;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS gushi_g4_bias_threshold NUMERIC(10, 6) NOT NULL DEFAULT 0.08;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS gushi_g5_bias_threshold NUMERIC(10, 6) NOT NULL DEFAULT 0.12;
+-- 订单仓位方向：long=开多/平多，short=开空/平空；旧订单为空，前端按 reason 推断。
+ALTER TABLE strategy_orders ADD COLUMN IF NOT EXISTS position_side TEXT;
 ALTER TABLE strategy_instances DROP CONSTRAINT IF EXISTS strategy_instances_strategy_type_check;
 ALTER TABLE strategy_instances ADD CONSTRAINT strategy_instances_strategy_type_check
-  CHECK (strategy_type IN ('gushi-ma', 'macd-kdj-momentum', 'ou-mean-reversion'));
+  CHECK (strategy_type IN ('gushi-ma', 'macd-kdj-momentum', 'ou-mean-reversion', 'ema-fractal'));

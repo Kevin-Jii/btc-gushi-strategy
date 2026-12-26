@@ -11,6 +11,7 @@ import type { DashboardState } from "../../../src/dashboard/dashboard-types.js";
 import { ApiClient } from "../services/ApiClient.js";
 import { FormatService } from "../services/FormatService.js";
 import { GlassCard } from "./GlassCard.js";
+import { AiMathAnalysisCard } from "../math-models/AiMathAnalysisCard.js";
 
 /** 主动分析类型，与后端 /api/ai-review 的 analysisType 取值一一对应。 */
 const ANALYSIS_OPTIONS = [
@@ -67,6 +68,8 @@ export class AiPanel extends Component<AiPanelProps, AiPanelState> {
             ))}
           </div>
         </GlassCard>
+
+        <AiMathAnalysisCard state={this.props.state} api={this.props.api} />
 
         <GlassCard title="最新审核结论">
           {!latest && <div className="empty">暂无 AI 审核记录</div>}

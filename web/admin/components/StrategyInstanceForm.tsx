@@ -22,7 +22,7 @@ interface StrategyInstanceFormProps {
 
 interface StrategyInstanceFormState {
   name: string;
-  type: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion";
+  type: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | "ema-fractal";
   symbol: string;
   interval: string;
   /** 以下三项以百分比字符串保存输入，提交时除以 100。 */
@@ -41,8 +41,17 @@ interface StrategyInstanceFormState {
   macdKdjJOversold: string;
   macdKdjRequireDifPositive: boolean;
   macdKdjRequireKdjOversold: boolean;
+  /** 葛氏均线/阈值（仅葛氏类型展示/生效）：快/中/慢线周期、量能倍数、G4/G5 乖离 %。 */
+  gushiFastMA: string;
+  gushiMidMA: string;
+  gushiSlowMA: string;
+  gushiVolumeMultiplier: string;
+  gushiG4BiasPercent: string;
+  gushiG5BiasPercent: string;
   /** 卡尔曼信号平滑（数学模型预处理层，全类型通用）：只平滑信号输入，默认关。 */
   kalmanSmoothing: boolean;
+  /** 实例交易方向：默认只做多，改双向/只做空且启用后空头才下单。 */
+  direction: "long" | "short" | "both";
   saving: boolean;
   error: string | null;
 }
@@ -52,6 +61,7 @@ const INTERVALS: Record<StrategyInstanceFormState["type"], string[]> = {
   "gushi-ma": ["1h", "1d", "1w", "1M"],
   "macd-kdj-momentum": ["5m", "15m"],
   "ou-mean-reversion": ["1h", "4h", "1d", "1w"],
+  "ema-fractal": ["5m", "15m", "1h"],
 };
 
 export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, StrategyInstanceFormState> {
@@ -77,7 +87,14 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
           macdKdjJOversold: String(editing.macdKdjJOversold ?? 20),
           macdKdjRequireDifPositive: editing.macdKdjRequireDifPositive !== false,
           macdKdjRequireKdjOversold: editing.macdKdjRequireKdjOversold !== false,
+          gushiFastMA: String(editing.gushiFastMA ?? 20),
+          gushiMidMA: String(editing.gushiMidMA ?? 60),
+          gushiSlowMA: String(editing.gushiSlowMA ?? 120),
+          gushiVolumeMultiplier: String(editing.gushiVolumeMultiplier ?? 1.1),
+          gushiG4BiasPercent: String((editing.gushiG4BiasThreshold ?? 0.08) * 100),
+          gushiG5BiasPercent: String((editing.gushiG5BiasThreshold ?? 0.12) * 100),
           kalmanSmoothing: editing.kalmanSmoothing === true,
+          direction: editing.direction ?? "long",
           saving: false,
           error: null,
         }
@@ -99,7 +116,14 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
           macdKdjJOversold: "20",
           macdKdjRequireDifPositive: true,
           macdKdjRequireKdjOversold: true,
+          gushiFastMA: "20",
+          gushiMidMA: "60",
+          gushiSlowMA: "120",
+          gushiVolumeMultiplier: "1.1",
+          gushiG4BiasPercent: "8",
+          gushiG5BiasPercent: "12",
           kalmanSmoothing: false,
+          direction: "long",
           saving: false,
           error: null,
         };
@@ -110,6 +134,9 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
     this.setState((prev) => ({
       type,
       interval: INTERVALS[type].includes(prev.interval) ? prev.interval : INTERVALS[type][0],
+      // EMA+分型止损锁定 10% 展示（后端强制），切到该类型即显示锁定值。
+      stopLossPercent: type === "ema-fractal" ? "10" : prev.stopLossPercent,
+      trailingPercent: type === "ema-fractal" ? "10" : prev.trailingPercent,
     }));
   };
 
@@ -134,7 +161,15 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
       macdKdjJOversold: Number(s.macdKdjJOversold),
       macdKdjRequireDifPositive: s.macdKdjRequireDifPositive,
       macdKdjRequireKdjOversold: s.macdKdjRequireKdjOversold,
+      gushiFastMA: Number(s.gushiFastMA),
+      gushiMidMA: Number(s.gushiMidMA),
+      gushiSlowMA: Number(s.gushiSlowMA),
+      gushiVolumeMultiplier: Number(s.gushiVolumeMultiplier),
+      gushiG4BiasThreshold: Number(s.gushiG4BiasPercent) / 100,
+      gushiG5BiasThreshold: Number(s.gushiG5BiasPercent) / 100,
       kalmanSmoothing: s.kalmanSmoothing,
+      direction: s.direction,
+      takeProfitPct: s.type === "ema-fractal" ? 0.15 : 0,
     };
   }
 
@@ -173,6 +208,7 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
                 <option value="gushi-ma">葛氏八法则 · MA 趋势</option>
                 <option value="macd-kdj-momentum">MACD + KDJ 动量策略</option>
                 <option value="ou-mean-reversion">OU 均值回归 · 震荡</option>
+                <option value="ema-fractal">EMA20/50/100 + 威廉分型 · 5分钟</option>
               </select>
             </div>
             <div className="field">
@@ -199,14 +235,57 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
               <label>杠杆（倍）</label>
               <input className="input" inputMode="numeric" value={s.leverage} onChange={(e) => this.setState({ leverage: e.target.value })} />
             </div>
-            <div className="field">
-              <label>固定止损 %</label>
-              <input className="input" inputMode="decimal" value={s.stopLossPercent} onChange={(e) => this.setState({ stopLossPercent: e.target.value })} />
-            </div>
-            <div className="field">
-              <label>移动止损回撤 %</label>
-              <input className="input" inputMode="decimal" value={s.trailingPercent} onChange={(e) => this.setState({ trailingPercent: e.target.value })} />
-            </div>
+            {s.type === "ema-fractal" ? (
+              <>
+                <div className="field">
+                  <label>固定止盈 %（锁定）</label>
+                  <input className="input" value="15" disabled readOnly />
+                </div>
+                <div className="field">
+                  <label>固定止损 %（锁定，盈亏比 1.5）</label>
+                  <input className="input" value="10" disabled readOnly />
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="field">
+                  <label>固定止损 %</label>
+                  <input className="input" inputMode="decimal" value={s.stopLossPercent} onChange={(e) => this.setState({ stopLossPercent: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>移动止损回撤 %</label>
+                  <input className="input" inputMode="decimal" value={s.trailingPercent} onChange={(e) => this.setState({ trailingPercent: e.target.value })} />
+                </div>
+              </>
+            )}
+            {s.type === "gushi-ma" && (
+              <>
+                <div className="field">
+                  <label>快线周期（根）</label>
+                  <input className="input" inputMode="numeric" value={s.gushiFastMA} onChange={(e) => this.setState({ gushiFastMA: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>中线周期（根）</label>
+                  <input className="input" inputMode="numeric" value={s.gushiMidMA} onChange={(e) => this.setState({ gushiMidMA: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>慢线周期（根）</label>
+                  <input className="input" inputMode="numeric" value={s.gushiSlowMA} onChange={(e) => this.setState({ gushiSlowMA: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>量能确认倍数</label>
+                  <input className="input" inputMode="decimal" value={s.gushiVolumeMultiplier} onChange={(e) => this.setState({ gushiVolumeMultiplier: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>G4 乖离阈值 %</label>
+                  <input className="input" inputMode="decimal" value={s.gushiG4BiasPercent} onChange={(e) => this.setState({ gushiG4BiasPercent: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>G5 乖离阈值 %</label>
+                  <input className="input" inputMode="decimal" value={s.gushiG5BiasPercent} onChange={(e) => this.setState({ gushiG5BiasPercent: e.target.value })} />
+                </div>
+              </>
+            )}
             {s.type === "ou-mean-reversion" && (
               <>
                 <div className="field">
@@ -256,12 +335,24 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
               </label>
             </>
           )}
+          <div className="field">
+            <label>交易方向</label>
+            <select className="input" value={s.direction} onChange={(e) => this.setState({ direction: e.target.value as StrategyInstanceFormState["direction"] })}>
+              <option value="long">只做多（默认）</option>
+              <option value="both">多空双向</option>
+              <option value="short">只做空</option>
+            </select>
+            <div className="small muted">仅 EMA+威廉分型有做空入场规则；其余策略选双向/只做空也不会编造做空信号。改方向后须启用实例才下单。</div>
+          </div>
           <label className="small" style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
             <input type="checkbox" checked={s.kalmanSmoothing} onChange={(e) => this.setState({ kalmanSmoothing: e.target.checked })} />
             <span>卡尔曼信号平滑（数学模型预处理层，策略无关）：信号输入先经卡尔曼滤波平滑再喂策略，只平滑输入、不改规则/成交价/止损。默认关，先历史回测对比再开实盘。</span>
           </label>
           {s.type === "macd-kdj-momentum" && (
             <div className="small muted">提示：MACD+KDJ 持仓止损走 ATR 口径，上面的固定/移动止损百分比对该类型不生效；仓位比例与杠杆生效。</div>
+          )}
+          {s.type === "ema-fractal" && (
+            <div className="small muted">提示：完美多头+突破上分型做多、完美空头 EMA20&lt;EMA50&lt;EMA100+跌破下分型做空（左右各2根确认、未越 EMA100），缠绕不下单；止盈15%/止损10%锁定不可改。方向默认只做多，改双向/只做空并启用后空头才下单。默认 5m、默认停用，先历史回测。</div>
           )}
           {s.type === "ou-mean-reversion" && (
             <div className="small muted">提示：OU 逆势入场（z 向下穿越入场阈值且半衰期过滤通过才买，回归出场阈值离场），单边行情靠固定止损兜底；先历史回测、默认停用，不要直接开自动。</div>

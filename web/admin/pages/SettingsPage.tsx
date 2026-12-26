@@ -5,10 +5,13 @@
  * 口径（与后端守卫一致，页面明示）：
  * - 手动交易只受「全局交易总开关」约束，其余开关只管策略自动下单。
  * - 止损卖出单独控制：总开关/自动开关/方向都不拦止损，
- *   只有打开危险开关「禁止止损卖出」才会连止损一起停。
+ *   只有打开危险开关「禁止止损平仓」才会连止损一起停。
  * - 金额上限 0=不限制；单笔按保证金、持仓按名义价值，超出自动缩量。
  * - 数学风控（GARCH/Kelly/VaR）默认关闭，只管策略入场定仓/预检；
  *   开启前先看 docs/数学方法第一批验收.md 的 ETH 对比，实盘先关自动观察。
+ * - Sigmoid 动态天平默认关闭：独立仓位层，目标权重/当前权重/信号实时读数
+ *   在本页与数据模型 tab 同源展示，β/γ/粉尘阈值可调；ETH 对比见
+ *   docs/Sigmoid动态天平第二阶段.md，结论未达硬线、默认保持关。
  */
 import { Component } from "react";
 import type { ReactElement } from "react";
@@ -57,7 +60,7 @@ const AMOUNT_FIELDS: Array<{
 
 /** 数学风控数值参数：键名 + 名称 + 单位 + 说明，与后端校验范围一致。 */
 const MATH_FIELDS: Array<{
-  key: "garchTargetVolPct" | "garchLookbackBars" | "varLimitPct" | "varLookbackBars";
+  key: "garchTargetVolPct" | "garchLookbackBars" | "varLimitPct" | "varLookbackBars" | "sigmoidBeta" | "sigmoidGamma" | "sigmoidMinRebalancePct";
   label: string;
   unit: string;
   description: string;
@@ -79,6 +82,24 @@ const MATH_FIELDS: Array<{
     label: "单笔 VaR 限额（% 权益）",
     unit: "% 权益",
     description: "预估单笔 99% VaR 超过此比例拦截开仓。限额须按周期分档（见下方建议行）：1h 约 6%、4h 约 12%、1d 约 26%（名义/权益 1.5x 基准），统一 10% 在 1d/4h 误拦严重。",
+  },
+  {
+    key: "sigmoidBeta",
+    label: "天平 β 激进系数",
+    unit: "",
+    description: "信号→权重敏感度（0~8，默认 2）：越大权重随信号摆动越剧烈，0=恒定中枢。调参计入回测尝试次数。",
+  },
+  {
+    key: "sigmoidGamma",
+    label: "天平 γ 库存偏置系数",
+    unit: "",
+    description: "弹簧恢复力（0~8，默认 1）：仓位越重目标越被往下拉，防权重极端漂移；0=关弹簧。",
+  },
+  {
+    key: "sigmoidMinRebalancePct",
+    label: "天平最小调仓阈值（个百分点）",
+    unit: "个百分点",
+    description: "楔形粉尘半宽（0.5~30，默认 5）：目标与当前权重差小于它不调仓，突破才下调仓单，省手续费。",
   },
   {
     key: "varLookbackBars",
@@ -186,7 +207,7 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
         <div className="setting-text">
           <div className="setting-label">策略方向控制</div>
           <div className="small muted">
-            只买不卖：策略可入场、信号卖出被拦截；只卖不买：策略不入场、已有仓位可信号退出。止损不受方向控制。
+            只买不卖：可开多/平空，不可开空/信号平多；只卖不买：可开空/平多，不可开多/信号平空。止损平仓不受方向控制。实例方向另行决定是否产生做空入场。
           </div>
         </div>
         <div className="segmented" role="group" aria-label="策略方向控制">
@@ -281,7 +302,7 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
           />
           <SettingToggle
             label="自动交易总开关"
-            description="关闭后策略不入场、不按信号卖出；各策略实例的启用状态保留，重新打开即恢复。止损仍生效，手动交易不受影响。"
+            description="关闭后策略不开仓、不按信号平仓；各策略实例的启用状态保留，重新打开即恢复。止损平仓仍生效，手动交易不受影响。"
             checked={settings.autoTradingEnabled}
             busy={busy}
             onChange={this.toggle("autoTradingEnabled", "自动交易总开关")}
@@ -289,7 +310,7 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
           {this.renderDirection(settings)}
           <SettingToggle
             label="禁止策略新开仓"
-            description="只允许已有仓位按信号/止损退出，策略不再开新仓。手动买入不受影响。"
+            description="只允许已有仓位按信号/止损退出，策略不再开多/开空。手动开仓不受影响。"
             checked={settings.blockNewPositions}
             busy={busy}
             onChange={this.toggle("blockNewPositions", "禁止策略新开仓")}
@@ -298,19 +319,19 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
 
         <GlassCard title="仓位控制">
           <SettingToggle
-            label="禁止策略卖出已有仓位"
-            description="信号卖出被拦截并记日志，已有仓位继续持有；止损卖出不受此开关影响，手动卖出也不受影响。"
+            label="禁止策略平仓已有仓位"
+            description="信号平多/平空都被拦截并记日志，已有仓位继续持有；止损平仓不受此开关影响，手动平仓也不受影响。"
             checked={settings.blockStrategySellExisting}
             busy={busy}
-            onChange={this.toggle("blockStrategySellExisting", "禁止策略卖出已有仓位")}
+            onChange={this.toggle("blockStrategySellExisting", "禁止策略平仓已有仓位")}
           />
           <SettingToggle
-            label="禁止止损卖出"
-            description="危险：固定/移动止损触发也不平仓，仓位失去止损保护。默认关闭，开启需二次确认。"
+            label="禁止止损平仓"
+            description="危险：止损触发也不平多/平空，仓位失去止损保护。默认关闭，开启需二次确认。"
             checked={settings.blockStopLossSell}
             danger
             busy={busy}
-            onChange={this.toggle("blockStopLossSell", "禁止止损卖出", true)}
+            onChange={this.toggle("blockStopLossSell", "禁止止损平仓", true)}
           />
           {AMOUNT_FIELDS.slice(0, 2).map((field) => this.renderAmount(field, settings))}
         </GlassCard>
@@ -357,7 +378,7 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
             <div className="setting-row" key={item.strategyId}>
               <div className="setting-text">
                 <div className="setting-label">
-                  {item.strategyId === "gushi-ma" ? "葛氏" : item.strategyId === "ou-mean-reversion" ? "OU 均值回归" : "MACD+KDJ"} Kelly 读数
+                  {item.strategyId === "gushi-ma" ? "葛氏" : item.strategyId === "ou-mean-reversion" ? "OU 均值回归" : item.strategyId === "ema-fractal" ? "EMA+威廉分型" : "MACD+KDJ"} Kelly 读数
                   <span className="badge">
                     {typeof item.halfKellyCapPct !== "number" || !Number.isFinite(item.halfKellyCapPct) ? "不约束" : `上限 ${item.halfKellyCapPct.toFixed(1)}%`}
                   </span>
@@ -373,7 +394,7 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
             busy={busy}
             onChange={this.toggle("varEnabled", "VaR/CVaR 事前限额")}
           />
-          {MATH_FIELDS.slice(2).map((field) => this.renderMathNumber(field, settings))}
+          {MATH_FIELDS.filter((field) => field.key.startsWith("var")).map((field) => this.renderMathNumber(field, settings))}
           <div className="setting-row">
             <div className="setting-text">
               <div className="setting-label">
@@ -404,6 +425,25 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
                   ? "当前 K 线样本不足以拟合广义帕累托尾部，暂不展示假数字。"
                   : `广义帕累托外推（${runtime.mathRisk.interval}，样本 ${runtime.mathRisk.evt.samples} 根、超阈值 ${runtime.mathRisk.evt.exceedances} 根、ξ=${runtime.mathRisk.evt.shapeXi.toFixed(2)}）：99% VaR ${runtime.mathRisk.evt.var99Pct.toFixed(1)}%、99.9% CVaR ${runtime.mathRisk.evt.cvar999Pct.toFixed(1)}%，样本内最大单根损失 ${runtime.mathRisk.evt.maxObservedLossPct.toFixed(1)}%。只作压力参考，不拦截下单。`}
               </div>
+            </div>
+          </div>
+          <SettingToggle
+            label="Sigmoid 动态天平仓位"
+            description={`独立仓位层（不产生入场信号）：目标权重=1/(1+e^(β·Signal+γ·库存偏置))，封顶实例仓位后再经 GARCH 缩放/Kelly 取小/VaR 预检；持仓中目标与当前权重差突破粉尘阈值才调仓，止损优先。当前 ${runtime.mathRisk.interval} 多头分数 ${runtime.mathRisk.sigmoid.bullishScore === null ? "样本不足" : runtime.mathRisk.sigmoid.bullishScore.toFixed(2)}、目标权重 ${runtime.mathRisk.sigmoid.targetWeightPct === null ? "—" : `${runtime.mathRisk.sigmoid.targetWeightPct.toFixed(1)}%`}、当前权重 ${runtime.mathRisk.sigmoid.currentWeightPct === null ? "—" : `${runtime.mathRisk.sigmoid.currentWeightPct.toFixed(1)}%`}。ETH 三周期回测收益/Calmar 改善但回撤未一致改善，默认关，开启前先关自动观察日志。`}
+            checked={settings.sigmoidEnabled}
+            busy={busy}
+            onChange={this.toggle("sigmoidEnabled", "Sigmoid 动态天平仓位")}
+          />
+          {MATH_FIELDS.filter((field) => field.key.startsWith("sigmoid")).map((field) => this.renderMathNumber(field, settings))}
+          <div className="setting-row">
+            <div className="setting-text">
+              <div className="setting-label">
+                天平实时读数（{runtime.mathRisk.interval}）
+                <span className="badge">
+                  {runtime.mathRisk.sigmoid.targetWeightPct === null ? "样本不足" : `目标 ${runtime.mathRisk.sigmoid.targetWeightPct.toFixed(1)}% · 当前 ${runtime.mathRisk.sigmoid.currentWeightPct === null ? "—" : `${runtime.mathRisk.sigmoid.currentWeightPct.toFixed(1)}%`}`}
+                </span>
+              </div>
+              <div className="small muted">{runtime.mathRisk.sigmoid.note}</div>
             </div>
           </div>
           <div className="setting-row">

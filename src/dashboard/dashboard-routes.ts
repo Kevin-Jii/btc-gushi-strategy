@@ -38,6 +38,12 @@ export class DashboardRoutes {
     "/api/performance": { method: "GET", errorStatus: 500, handler: async (_request, response, requestUrl) => { DashboardHttp.json(response, 200, await runtime.getPerformance(requestUrl.searchParams.get("strategyId") ?? undefined)); } },
     "/api/interval": { method: "POST", errorStatus: 400, handler: async (request, response) => { await runtime.switchInterval(await DashboardHttp.readBody(request)); DashboardHttp.json(response, 200, runtime.state()); } },
     "/api/ai-chat": { method: "POST", handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.chatWithAi(await DashboardHttp.readBody(request))); } },
+    // 马尔可夫概率矩阵按周期拉取：只重算展示矩阵，不切换图表/实盘周期，不下单。
+    "/api/markov": { method: "GET", errorStatus: 400, handler: async (_request, response, requestUrl) => {
+      DashboardHttp.json(response, 200, await runtime.markovForInterval(requestUrl.searchParams.get("interval") ?? undefined));
+    } },
+    // AI 数学分析一键触发：数学模型上下文 -> 结构化五段分析，只分析不下单。
+    "/api/ai-math-analysis": { method: "POST", handler: async (_request, response) => { DashboardHttp.json(response, 200, await runtime.analyzeMathWithAi("manual")); } },
     "/api/ai-review": { method: "POST", handler: async (_request, response) => { await runtime.reviewLatest(); DashboardHttp.json(response, 200, runtime.state()); } },
     // 全局设置：局部更新合并校验后持久化并即时下发执行引擎，返回最新状态。
     "/api/settings": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.updateGlobalSettings(await DashboardHttp.readBody(request))); } },
@@ -50,6 +56,10 @@ export class DashboardRoutes {
     "/api/strategy-instances/pause-all": { method: "POST", errorStatus: 400, handler: async (_request, response) => { DashboardHttp.json(response, 200, await runtime.pauseAllStrategyInstances()); } },
     "/api/backtest": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.backtest(await DashboardHttp.readBody(request))); } },
     // 策略实例历史回测：OKX 历史 K 线分页拉取或 CSV 导入，严格按策略逐根模拟，只模拟不下单。
+    "/api/evolution": { method: "GET", errorStatus: 400, handler: async (_request, response) => { DashboardHttp.json(response, 200, await runtime.evolutionSnapshot()); } },
+    "/api/evolution/start": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.startEvolution(await DashboardHttp.readBody(request))); } },
+    "/api/evolution/promote": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.promoteChallenger(await DashboardHttp.readBody(request))); } },
+    "/api/evolution/discard": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.discardChallenger(await DashboardHttp.readBody(request))); } },
     "/api/strategy-instances/backtest": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.historyBacktest(await DashboardHttp.readBody(request))); } },
     "/api/trade-review": { method: "POST", handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.reviewManualTrade(await DashboardHttp.readBody(request))); } },
     "/api/trade": { method: "POST", handler: async (request, response) => { await runtime.manualTrade(await DashboardHttp.readBody(request)); DashboardHttp.json(response, 200, runtime.state()); } },

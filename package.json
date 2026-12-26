@@ -8,11 +8,12 @@
     "build": "tsc && cp src/persistence/postgres-schema.sql dist/persistence/postgres-schema.sql && npm run build:web",
     "typecheck:web": "tsc -p tsconfig.web.json --noEmit",
     "build:web": "npm run typecheck:web && vite build",
+    "build:web:plain": "npm run typecheck:web && OBFUSCATE=false vite build",
     "start": "npm run build && node dist/dashboard/dashboard-server.js",
     "dev": "node scripts/dev.mjs",
     "backtest": "tsx src/index.ts",
     "okx-live": "tsx src/index.ts okx-live",
-    "test": "tsc --noEmit && tsx src/ai/langchain-advisor.test.ts && tsx src/strategies/strategy.test.ts && tsx src/backtest/history-backtest.test.ts && tsx src/math-models/math-risk.test.ts && tsx src/math-models/math2.test.ts && tsx src/math-models/math-future.test.ts"
+    "test": "tsc --noEmit && tsx src/ai/langchain-advisor.test.ts && tsx src/ai/math-context.test.ts && tsx src/ai/math-analysis-parser.test.ts && tsx src/strategies/strategy.test.ts && tsx src/backtest/history-backtest.test.ts && tsx src/math-models/math-risk.test.ts && tsx src/math-models/math2.test.ts && tsx src/math-models/math-future.test.ts && tsx src/math-models/markov-chain.test.ts && tsx src/strategies/ema-fractal/ema-fractal.test.ts && tsx src/live/short-trading.test.ts && tsx src/evolution/evolution.test.ts && tsx src/math-models/sigmoid-balance.test.ts"
   },
   "keywords": [],
   "author": "",
@@ -25,6 +26,7 @@
     "@types/react-dom": "^19.2.5",
     "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "^6.1.0",
+    "javascript-obfuscator": "^5.12.2",
     "tsx": "^4.23.12",
     "typescript": "^7.0.2",
     "vite": "^8.2.2",

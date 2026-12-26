@@ -1,7 +1,8 @@
 /**
  * math-models/MathModelsPanel —— 首页底部「数据模型」tab 内容。
  * 职责：把全部数学模型的实时数据同屏展示——GARCH 波动率/Kelly 上限/
- * VaR-CVaR/EVT 尾部/卡尔曼滤波/OU 均值回归/策略绩效评价与各开关状态。
+ * VaR-CVaR/EVT 尾部/卡尔曼滤波/OU 均值回归/Sigmoid 动态天平（信号/
+ * 目标权重/当前权重/βγ，参数在设置页调）/策略绩效评价与各开关状态。
  * 数据全部来自状态推送（settingsRuntime.mathRisk + settings + executions），
  * 随推送自动刷新；无数据明示「样本不足」，不编造、不自行请求、不下单。
  * 口径：卡尔曼/OU 为展示读数（近 300 根重放/按实例参数评估）；
@@ -17,9 +18,12 @@ import { MathFormat } from "./MathFormat.js";
 import { MATH_STRATEGY_NAMES } from "./types.js";
 import { DashboardStateDefaults } from "../services/DashboardStateDefaults.js";
 import { ResearchModelsCard } from "./ResearchModelsCard.js";
+import { AiMathAnalysisCard } from "./AiMathAnalysisCard.js";
+import type { ApiClient } from "../services/ApiClient.js";
 
 interface MathModelsPanelProps {
   state: DashboardState;
+  api: ApiClient;
 }
 
 /** 单个模型卡：标题行（模型名 + 开关徽标）+ 指标行列表。 */
@@ -60,6 +64,7 @@ export class MathModelsPanel extends Component<MathModelsPanelProps> {
     const evt = math.evt;
     const kalman = math.kalman;
     const ou = math.ou;
+    const sigmoid = math.sigmoid;
     // 卡尔曼平滑为实例级开关：徽标汇总运行中且已开启的实例（策略无关）。
     const kalmanOnInstances = (Array.isArray(state.strategyInstances) ? state.strategyInstances : []).filter((item) => item.running && item.kalmanSmoothing);
     return (
@@ -68,6 +73,7 @@ export class MathModelsPanel extends Component<MathModelsPanelProps> {
           {state.symbol} · {math.interval} · 随状态推送刷新；风控开关在设置页调整，卡尔曼平滑在策略实例表单勾选。
           卡尔曼/OU 为展示读数（近 {kalman.bars} 根已收盘 K 线），不改变实盘信号。
         </p>
+        <AiMathAnalysisCard state={state} api={this.props.api} />
         <div className="mm-grid">
           <ModelCard title="GARCH 波动率仓位" badge={MathFormat.onOff(settings.garchEnabled)} badgeOn={settings.garchEnabled}>
             <ModelRow label="预测年化波动" value={MathFormat.pct(math.garchForecastVolPct, 0)} />
@@ -75,6 +81,16 @@ export class MathModelsPanel extends Component<MathModelsPanelProps> {
             <ModelRow label="降仓缩放因子" value={(Number.isFinite(math.garchScale) ? math.garchScale : 1).toFixed(2)} hint="只降不升，下限 0.10"
               tone={math.garchScale < 1 ? "warn" : undefined} />
             <ModelRow label="回看根数" value={`${settings.garchLookbackBars} 根`} />
+          </ModelCard>
+
+          <ModelCard title="Sigmoid 动态天平仓位" badge={MathFormat.onOff(settings.sigmoidEnabled)} badgeOn={settings.sigmoidEnabled}>
+            <ModelRow label="多头分数" value={MathFormat.num(sigmoid.bullishScore)} hint="趋势偏离/动量/均线结构合成 ∈(-1,1)"
+              tone={sigmoid.bullishScore === null ? undefined : sigmoid.bullishScore >= 0 ? "up" : "down"} />
+            <ModelRow label="三特征" value={sigmoid.trendBias === null ? "样本不足" : `${sigmoid.trendBias.toFixed(2)} / ${(sigmoid.momentum ?? 0).toFixed(2)} / ${(sigmoid.structure ?? 0).toFixed(2)}`} hint="趋势偏离 / 动量 / 均线结构" />
+            <ModelRow label="目标权重" value={MathFormat.pct(sigmoid.targetWeightPct)} hint="封顶实例仓位，入场定仓基数" />
+            <ModelRow label="当前权重" value={MathFormat.pct(sigmoid.currentWeightPct)} hint="保证金/权益市价估算，无仓为 0" />
+            <ModelRow label="参数 β / γ / 粉尘阈值" value={`${settings.sigmoidBeta} / ${settings.sigmoidGamma} / ${settings.sigmoidMinRebalancePct} 个百分点`} hint="设置页可调，默认关" />
+            <div className="mm-reason">{sigmoid.note}</div>
           </ModelCard>
 
           <ModelCard title="VaR / CVaR 事前限额" badge={MathFormat.onOff(settings.varEnabled)} badgeOn={settings.varEnabled}>

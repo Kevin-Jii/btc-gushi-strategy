@@ -8,7 +8,7 @@ import { createStrategyConfig } from "../config/strategy.config.js";
 import { loadCandlesFromCsvContent } from "../data/market-data.js";
 import { runBacktest } from "../backtest/backtest-engine.js";
 import { CsvCandleParser, HistoryBacktestEngine } from "../backtest/history-backtest.js";
-import { EvtTailRisk, GarchVolatility, HistoricalVar, KalmanTrendFilter, KellySizer, OuMeanReversion, defaultOuConfig } from "../math-models/index.js";
+import { EvtTailRisk, GarchVolatility, HistoricalVar, KalmanTrendFilter, KellySizer, MarkovChainModel, OuMeanReversion, SigmoidBalanceLayer, defaultOuConfig } from "../math-models/index.js";
 import type { AccountBalance } from "../exchange/trading-types.js";
 import { LiveTrader } from "../live/live-trader.js";
 import type { LiveTraderAction, LiveTraderStatus } from "../live/live-trader.js";
@@ -16,14 +16,18 @@ import type { DashboardActivity, DashboardOrder, DashboardState, StrategyDashboa
 import { logger } from "../utils/logger.js";
 import { createPlatformRuntime, type PlatformRuntime } from "../exchange/platform-factory.js";
 import { createLangChainAdvisorConfig, LangChainAdvisor } from "../ai/langchain-advisor.js";
+import { AiMathContextBuilder } from "../ai/math-context.js";
+import type { AiMathAnalysis } from "../ai/ai-types.js";
 import { createPostgresRepository, PostgresRepository } from "../persistence/postgres-repository.js";
 import type { PersistedAiReviewRecord, PersistedOrder, StrategyPerformance } from "../persistence/persistence-types.js";
 import { DashboardHttp } from "./dashboard-http.js";
 import { StrategyInstanceModel, type StrategyInstance, type StrategyType } from "../strategies/strategy-instance.js";
+import { EmaFractalRules } from "../strategies/ema-fractal/ema-fractal-rules.js";
 import { StrategyInstanceStore } from "../persistence/strategy-instance-store.js";
 import { ChartInterval } from "../exchange/interval.js";
 import { GlobalTradingSettingsModel, type GlobalTradingSettings } from "../control/global-trading-settings.js";
 import { GlobalSettingsStore } from "../persistence/global-settings-store.js";
+import { EvolutionService } from "../evolution/evolution-service.js";
 
 /**
  * 仪表盘运行时：构造时装配各子系统，start() 后开始行情/账户刷新与广播。
@@ -80,8 +84,21 @@ export class DashboardRuntime {
   /** 全局策略控制设置（设置页开关）：启动加载、改动即时保存并下发执行引擎。 */
   private globalSettings: GlobalTradingSettings = GlobalTradingSettingsModel.defaults();
   private readonly settingsStore: GlobalSettingsStore;
+  /** 进化实验室服务：GA 参数进化任务与挑战者包（人工晋升才生成实例，默认停用）。 */
+  private readonly evolutionService: EvolutionService;
   /** 每日亏损停机已触发标记（按本地日期）：同一天只自动关一次自动开关，不反复打日志。 */
   private dailyLossHaltedDate = "";
+  /** AI 数学分析最近结果与历史（只分析不下单）；定时开关默认关。 */
+  private aiMathAnalysis: AiMathAnalysis | null = null;
+  private aiMathAnalysisHistory: AiMathAnalysis[] = [];
+  private aiMathTimer: ReturnType<typeof setInterval> | null = null;
+  private aiMathInFlight: Promise<AiMathAnalysis> | null = null;
+  /** 最近一次历史回测指标摘要（夏普/Calmar/DSR 等）；未跑过为 null，AI 上下文据此明说无数据。 */
+  private lastBacktestSummary: unknown = null;
+  /** 概率矩阵页所选周期矩阵（AI 上下文引用此口径并注明周期）；未选过为 null，用图表周期矩阵。 */
+  private selectedMarkovView: DashboardState["settingsRuntime"]["mathRisk"]["markov"] | null = null;
+  /** 非图表周期矩阵 K 线缓存（标的+周期 -> 收盘价序列）：60 秒内复用，防频繁切换打 OKX。 */
+  private markovCandleCache = new Map<string, { closes: number[]; fetchedAt: number }>();
 
   public constructor() {
     this.runtime = createPlatformRuntime(process.env, createStrategyConfig());
@@ -89,6 +106,7 @@ export class DashboardRuntime {
     this.repository = createPostgresRepository(process.env);
     this.instanceStore = new StrategyInstanceStore(this.repository);
     this.settingsStore = new GlobalSettingsStore(this.repository);
+    this.evolutionService = new EvolutionService(this.repository);
     this.trader = new LiveTrader(this.runtime.client, {
       config: this.runtime.config.strategy,
       symbol: this.runtime.symbol,
@@ -106,7 +124,9 @@ export class DashboardRuntime {
       onTradeBlocked: (detail) => this.addActivity({ type: "system", title: "下单被全局设置拦截", detail }),
       onRiskNotice: (detail) => this.addActivity({ type: "system", title: "数学风控定仓", detail }),
       getStrategyTradeReturns: (strategyId) => this.strategyTradeReturns(strategyId),
-      onAiReview: (input, result) => { const inferredStrategyId = String(input.evaluation.signal.buy) === "MACD_KDJ_BUY" || String(input.evaluation.signal.sell) === "MACD_KDJ_EXIT" ? "macd-kdj-momentum" : String(input.evaluation.signal.buy) === "OU_BUY" || String(input.evaluation.signal.sell) === "OU_EXIT" ? "ou-mean-reversion" : "gushi-ma"; const strategyId = this.trader.getStatus().positionStrategyId ?? inferredStrategyId; return this.repository?.saveAiReview({ strategyId, strategyName: this.trader.strategyNames[strategyId], strategyVersion: "1.0.0", interval: this.runtime.client.interval ?? this.runtime.interval, input, result }); },
+      // AI 交易审核带数学模型上下文：与数据模型 tab 同口径，只作风险证据。
+      getAiMathContext: () => this.aiMathContext(),
+      onAiReview: (input, result) => { const inferredStrategyId = String(input.evaluation.signal.buy) === "MACD_KDJ_BUY" || String(input.evaluation.signal.sell) === "MACD_KDJ_EXIT" ? "macd-kdj-momentum" : String(input.evaluation.signal.buy) === "OU_BUY" || String(input.evaluation.signal.sell) === "OU_EXIT" ? "ou-mean-reversion" : String(input.evaluation.signal.buy) === "EMA_FRACTAL_LONG" || String(input.evaluation.signal.shortEntry) === "EMA_FRACTAL_SHORT" ? "ema-fractal" : "gushi-ma"; const strategyId = this.trader.getStatus().positionStrategyId ?? inferredStrategyId; return this.repository?.saveAiReview({ strategyId, strategyName: this.trader.strategyNames[strategyId], strategyVersion: "1.0.0", interval: this.runtime.client.interval ?? this.runtime.interval, input, result }); },
     });
   }
 
@@ -337,6 +357,8 @@ export class DashboardRuntime {
         latest: status.aiValidation,
         history: status.aiHistory,
         outcomeReviews: this.outcomeReviews.map((item) => ({ strategyId: item.strategyId, symbol: item.symbol, realizedProfit: item.realizedProfit, realizedProfitPercent: item.realizedProfitPercent, review: item.review })),
+        mathAnalysis: this.aiMathAnalysis,
+        mathAnalysisHistory: this.aiMathAnalysisHistory,
       },
       activity: this.activity,
       strategies: this.strategySummaries(status),
@@ -425,6 +447,7 @@ export class DashboardRuntime {
   private async loadGlobalSettings(): Promise<void> {
     this.globalSettings = await this.settingsStore.load();
     this.trader.setGlobalSettings(this.globalSettings);
+    this.rescheduleAiMathAnalysis();
     logger.info(`全局策略控制设置已加载（总开关 ${this.globalSettings.masterTradingEnabled ? "开" : "关"} · 自动 ${this.globalSettings.autoTradingEnabled ? "开" : "关"} · 方向 ${this.globalSettings.directionMode}）`);
   }
 
@@ -443,6 +466,7 @@ export class DashboardRuntime {
     await this.settingsStore.save(next);
     this.globalSettings = next;
     this.trader.setGlobalSettings(next);
+    this.rescheduleAiMathAnalysis();
     this.addActivity({ type: "system", title: "全局设置已更新", detail: changes.join("；") });
     return this.state();
   }
@@ -451,7 +475,7 @@ export class DashboardRuntime {
   private dailyPnl(): { realized: number; unrealized: number; total: number } {
     const now = new Date();
     const realized = this.orders
-      .filter((order) => order.side === "SELL" && order.realizedProfit !== undefined)
+      .filter((order) => order.realizedProfit !== undefined)
       .filter((order) => {
         const at = new Date(order.timestamp);
         return at.getFullYear() === now.getFullYear() && at.getMonth() === now.getMonth() && at.getDate() === now.getDate();
@@ -460,7 +484,7 @@ export class DashboardRuntime {
     const status = this.trader.getStatus();
     const markPrice = this.latestPrice || status.latestCandle?.close || 0;
     const unrealized = status.position && markPrice > 0
-      ? (markPrice - status.position.entryPrice) * status.position.quantity
+      ? (status.position.side === "short" ? -1 : 1) * (markPrice - status.position.entryPrice) * status.position.quantity
       : 0;
     return { realized, unrealized, total: realized + unrealized };
   }
@@ -475,9 +499,88 @@ export class DashboardRuntime {
       ?? this.strategyInstances.find((item) => item.type === strategyId);
     const leverage = instance?.leverage ?? 3;
     return this.orders
-      .filter((order) => order.strategyId === strategyId && order.side === "SELL" && order.realizedProfitPercent !== undefined)
+      .filter((order) => order.strategyId === strategyId && order.realizedProfitPercent !== undefined)
       .sort((a, b) => a.timestamp - b.timestamp)
       .map((order) => ((order.realizedProfitPercent ?? 0) / 100) * leverage);
+  }
+
+
+  /**
+   * 组装马尔可夫矩阵视图：给定收盘价序列与矩阵周期，算转移矩阵并叠加持仓分析。
+   * 持仓止损参数取运行实例（按图表周期匹配），与矩阵周期无关；
+   * 系统无固定止盈，假设止盈价 = 入场价 ± 2 倍止损距离，页面与 AI 均明示为假设。
+   * 只分析展示，不参与信号与下单。
+   */
+  private buildMarkovView(closes: number[], interval: string): DashboardState["settingsRuntime"]["mathRisk"]["markov"] {
+    const status = this.trader.getStatus();
+    const chartInterval = this.runtime.client.interval ?? this.runtime.interval;
+    const latestClose = closes.at(-1) ?? null;
+    // 马尔可夫概率矩阵：近 300 根已收盘 K 线离散化建转移矩阵，只分析展示不下单。
+    // 有持仓时叠加持仓分析：止损价按运行实例固定/移动止损近似，
+    // 系统无固定止盈，假设止盈价 = 入场价 ± 2 倍止损距离，页面与 AI 均明示为假设。
+    const markovSnapshot = MarkovChainModel.estimate(closes, 300);
+    const markPrice = this.latestPrice || status.latestCandle?.close || latestClose || 0;
+    const runningInstance = this.strategyInstances.find((item) => item.enabled && item.symbol === this.trader.symbol && item.interval === chartInterval)
+      ?? this.strategyInstances.find((item) => item.enabled && item.symbol === this.trader.symbol);
+    const stopLossPct = runningInstance?.stopLossPct ?? this.runtime.config.strategy.stopLossPct;
+    const trailingStopPct = runningInstance?.trailingStopPct ?? this.runtime.config.strategy.trailingStopPct;
+    const exchangePosition = this.exchangePositions.find((item) => item.symbol === this.trader.symbol && item.quantity > 0)
+      ?? this.exchangePositions.find((item) => item.quantity > 0);
+    const positionSummary = status.position && markPrice > 0
+      ? { side: status.position.side, entryPrice: status.position.entryPrice, markPrice, quantity: status.position.quantity, source: "策略持仓" }
+      : exchangePosition
+        ? { side: exchangePosition.side, entryPrice: exchangePosition.entryPrice, markPrice: exchangePosition.markPrice || markPrice, quantity: exchangePosition.quantity, source: "交易所持仓" }
+        : null;
+    let positionAnalysis: ReturnType<typeof MarkovChainModel.analyzePosition> = null;
+    if (positionSummary && stopLossPct > 0) {
+      const direction = positionSummary.side === "long" ? 1 : -1;
+      const fixedStop = positionSummary.entryPrice * (1 - direction * stopLossPct);
+      const peakPrice = status.position?.peakPrice ?? positionSummary.markPrice;
+      const trailingStop = direction > 0 ? peakPrice * (1 - trailingStopPct) : peakPrice * (1 + trailingStopPct);
+      const stopPrice = direction > 0 ? Math.max(fixedStop, trailingStop) : Math.min(fixedStop, trailingStop);
+      const takeProfitPrice = positionSummary.entryPrice * (1 + direction * stopLossPct * 2);
+      positionAnalysis = MarkovChainModel.analyzePosition(closes, markovSnapshot, {
+        side: positionSummary.side,
+        entryPrice: positionSummary.entryPrice,
+        markPrice: positionSummary.markPrice,
+        quantity: positionSummary.quantity,
+        stopPrice,
+        takeProfitPrice,
+      });
+      if (positionAnalysis) {
+        positionAnalysis = { ...positionAnalysis, note: `${positionAnalysis.note}；止损价按实例固定 ${(stopLossPct * 100).toFixed(1)}%/移动 ${(trailingStopPct * 100).toFixed(1)}% 近似，止盈价为假设（入场 ±2 倍止损距离，系统无固定止盈）` };
+      }
+    }
+    return { ...markovSnapshot, interval, symbol: this.trader.symbol, positionAnalysis, positionSummary };
+  }
+
+  /**
+   * 按所选周期拉取马尔可夫概率矩阵（概率矩阵页周期切换）。
+   * 与图表周期相同时直接用已订阅的已收盘 K 线；不同则走 OKX 历史 K 线分页拉取
+   * 近 300 根已收盘 K 线重算（60 秒缓存）。不切换图表/实盘策略周期，不下单；
+   * 非法周期明确报错，不静默回退冒充所选周期。所选矩阵记入 AI 上下文并注明周期。
+   */
+  public async markovForInterval(rawInterval?: string): Promise<DashboardState["settingsRuntime"]["mathRisk"]["markov"]> {
+    const chartInterval = this.runtime.client.interval ?? this.runtime.interval;
+    const interval = ChartInterval.normalize(rawInterval?.trim() ? rawInterval : chartInterval);
+    let closes: number[];
+    if (interval === chartInterval) {
+      closes = this.trader.getStatus().recentCandles.map((candle) => candle.close);
+    } else {
+      const cacheKey = `${this.trader.symbol}:${interval}`;
+      const cached = this.markovCandleCache.get(cacheKey);
+      if (cached && Date.now() - cached.fetchedAt < 60_000) {
+        closes = cached.closes;
+      } else {
+        if (!this.runtime.client.loadHistoryCandles) throw new Error("当前交易客户端不支持历史 K 线拉取，无法切换矩阵周期");
+        const candles = await this.runtime.client.loadHistoryCandles(this.trader.symbol, interval, { limit: 300 });
+        closes = candles.map((candle) => candle.close);
+        this.markovCandleCache.set(cacheKey, { closes, fetchedAt: Date.now() });
+      }
+    }
+    const view = this.buildMarkovView(closes, interval);
+    this.selectedMarkovView = view;
+    return view;
   }
 
   /** 数学风控当前读数：用当前标的已收盘 K 线算 GARCH/VaR，Kelly 按两策略历史成交。 */
@@ -502,6 +605,38 @@ export class DashboardRuntime {
       ? { lookbackBars: ouInstance.ouLookbackBars, entryZ: ouInstance.ouEntryZ, exitZ: ouInstance.ouExitZ, maxHalfLifeBars: ouInstance.ouMaxHalfLifeBars }
       : defaultOuConfig;
     const ouSnapshot = OuMeanReversion.evaluate(status.recentCandles, ouConfig);
+    // EMA+分型展示读数：当前图表 K 线同函数评估（含仅展示的做空信号），只展示不下单。
+    const emaFractalSnapshot = EmaFractalRules.evaluate(status.recentCandles);
+    // Sigmoid 天平展示读数：与实盘定仓/调仓同一函数（多头口径展示，
+    // 空头持仓时信号镜像在实盘判定内处理）；开关关时也展示、只看不下单。
+    const sigmoidSnapshot = SigmoidBalanceLayer.signalSnapshot(closes);
+    const runningInstance = this.strategyInstances.find((item) => item.enabled && item.symbol === this.trader.symbol);
+    const sigmoidCap = runningInstance?.positionFraction ?? 0.5;
+    const sigmoidPosition = status.position;
+    const sigmoidLeverage = runningInstance?.leverage ?? 3;
+    const quoteBalance = this.balances.find((balance) => balance.asset === this.trader.quoteAsset);
+    const sigmoidMargin = sigmoidPosition && latestClose !== null && sigmoidLeverage > 0
+      ? sigmoidPosition.quantity * latestClose / sigmoidLeverage : 0;
+    const sigmoidEquity = (quoteBalance?.free ?? 0) + sigmoidMargin
+      + (sigmoidPosition && latestClose !== null
+        ? (sigmoidPosition.side === "short" ? -1 : 1) * sigmoidPosition.quantity * (latestClose - sigmoidPosition.entryPrice)
+        : 0);
+    const sigmoidCurrentWeight = sigmoidPosition
+      ? (sigmoidEquity > 0 && sigmoidMargin > 0 ? sigmoidMargin / sigmoidEquity : null)
+      : 0;
+    const sigmoidDecision = SigmoidBalanceLayer.evaluate({
+      closes, side: sigmoidPosition?.side ?? "long",
+      currentWeight: sigmoidCurrentWeight ?? 0, instanceCap: sigmoidCap,
+      settings: {
+        enabled: this.globalSettings.sigmoidEnabled, beta: this.globalSettings.sigmoidBeta,
+        gamma: this.globalSettings.sigmoidGamma,
+        minRebalancePct: this.globalSettings.sigmoidMinRebalancePct,
+      },
+      holding: sigmoidPosition !== null,
+    });
+    // 马尔可夫概率矩阵：默认跟随图表周期；概率矩阵页可另选周期单独拉取重算，
+    // 不改变实盘策略周期与自动下单口径，只分析展示不下单。
+    const markovView = this.buildMarkovView(closes, interval);
     return {
       interval,
       garchForecastVolPct: forecast === null ? null : forecast * 100,
@@ -540,7 +675,31 @@ export class DashboardRuntime {
         sell: ouSnapshot?.sell ?? null,
         reason: ouSnapshot?.reason ?? `数据不足：OU 需要至少 ${ouConfig.lookbackBars + 1} 根已收盘 K 线，当前 ${status.recentCandles.length} 根`,
       },
-      kelly: (["gushi-ma", "macd-kdj-momentum", "ou-mean-reversion"] as const).map((strategyId) => {
+      emaFractal: {
+        ema20: emaFractalSnapshot?.ema20 ?? null,
+        ema50: emaFractalSnapshot?.ema50 ?? null,
+        ema100: emaFractalSnapshot?.ema100 ?? null,
+        alignment: emaFractalSnapshot?.alignment ?? null,
+        latestUpFractalPrice: emaFractalSnapshot?.latestUpFractal?.price ?? null,
+        latestDownFractalPrice: emaFractalSnapshot?.latestDownFractal?.price ?? null,
+        longEntry: emaFractalSnapshot?.longEntry ?? null,
+        shortSignal: emaFractalSnapshot?.shortSignal ?? null,
+        reason: emaFractalSnapshot?.reason ?? `数据不足：EMA+分型需要至少 102 根已收盘 K 线，当前 ${status.recentCandles.length} 根`,
+        note: "多空双向（实例方向默认只做多，改双向/只做空并启用才下空单）；止盈15%/止损10%锁定",
+      },
+      markov: markovView,
+      sigmoid: {
+        bullishScore: sigmoidSnapshot?.bullishScore ?? null,
+        trendBias: sigmoidSnapshot?.trendBias ?? null,
+        momentum: sigmoidSnapshot?.momentum ?? null,
+        structure: sigmoidSnapshot?.structure ?? null,
+        signal: sigmoidDecision.signal,
+        targetWeightPct: sigmoidSnapshot ? sigmoidDecision.targetWeight * 100 : null,
+        currentWeightPct: sigmoidCurrentWeight === null ? null : sigmoidCurrentWeight * 100,
+        inventoryBias: sigmoidPosition ? sigmoidDecision.inventoryBias : null,
+        note: sigmoidDecision.note,
+      },
+      kelly: (["gushi-ma", "macd-kdj-momentum", "ou-mean-reversion", "ema-fractal"] as const).map((strategyId) => {
         const estimate = KellySizer.estimate(this.strategyTradeReturns(strategyId));
         return {
           strategyId,
@@ -601,7 +760,7 @@ export class DashboardRuntime {
    */
   public async configureAutomation(body: string): Promise<DashboardState> {
     const parsed = JSON.parse(body) as { strategyIds?: unknown; enabled?: unknown };
-    const strategyIds = Array.isArray(parsed.strategyIds) ? [...new Set(parsed.strategyIds.filter((id): id is StrategyType => id === "gushi-ma" || id === "macd-kdj-momentum" || id === "ou-mean-reversion"))] : [];
+    const strategyIds = Array.isArray(parsed.strategyIds) ? [...new Set(parsed.strategyIds.filter((id): id is StrategyType => id === "gushi-ma" || id === "macd-kdj-momentum" || id === "ou-mean-reversion" || id === "ema-fractal"))] : [];
     if (strategyIds.length > 0) {
       if (strategyIds.includes("macd-kdj-momentum") && this.runtime.config.instrumentType !== "SWAP") throw new Error("MACD + KDJ 策略必须使用 OKX 永续合约（OKX_INSTRUMENT_TYPE=SWAP）");
       this.assertTradingReady();
@@ -746,6 +905,22 @@ export class DashboardRuntime {
         logger.info("已补种 OU 均值回归默认实例（默认停用，需手动启用）");
       }
     }
+    if (this.strategyInstances.length > 0 && !this.strategyInstances.some((item) => item.type === "ema-fractal")) {
+      // EMA+分型升级补种：老存储没有该类型时补一条内置默认（5m、默认停用）。
+      const emaDefault = StrategyInstanceModel.defaults({
+        symbol: this.runtime.symbol,
+        interval: this.runtime.interval,
+        positionFraction: this.runtime.positionFraction,
+        leverage: Number(process.env.OKX_AUTO_LEVERAGE ?? 3),
+        stopLossPct: this.runtime.config.strategy.stopLossPct,
+        trailingStopPct: this.runtime.config.strategy.trailingStopPct,
+      }).find((item) => item.type === "ema-fractal");
+      if (emaDefault) {
+        await this.instanceStore.save(emaDefault);
+        this.strategyInstances = [...this.strategyInstances, emaDefault];
+        logger.info("已补种 EMA+威廉分型默认实例（5m、默认停用，需手动启用）");
+      }
+    }
     this.refreshAutomationFromInstances();
   }
 
@@ -756,7 +931,7 @@ export class DashboardRuntime {
    */
   private refreshAutomationFromInstances(symbol = this.trader.symbol, interval = this.runtime.client.interval ?? this.runtime.interval): void {
     const runningTypes = new Set<StrategyType>();
-    for (const type of ["gushi-ma", "macd-kdj-momentum", "ou-mean-reversion"] as const) {
+    for (const type of ["gushi-ma", "macd-kdj-momentum", "ou-mean-reversion", "ema-fractal"] as const) {
       const instance = this.strategyInstances.find((item) => item.enabled && item.type === type && item.symbol === symbol && item.interval === interval);
       if (instance) {
         runningTypes.add(type);
@@ -775,6 +950,13 @@ export class DashboardRuntime {
           macdKdjRequireDifPositive: instance.macdKdjRequireDifPositive,
           macdKdjRequireKdjOversold: instance.macdKdjRequireKdjOversold,
           kalmanSmoothing: instance.kalmanSmoothing,
+          direction: instance.direction ?? "long",
+          gushiFastMA: instance.gushiFastMA ?? 20,
+          gushiMidMA: instance.gushiMidMA ?? 60,
+          gushiSlowMA: instance.gushiSlowMA ?? 120,
+          gushiVolumeMultiplier: instance.gushiVolumeMultiplier ?? 1.1,
+          gushiG4BiasThreshold: instance.gushiG4BiasThreshold ?? 0.08,
+          gushiG5BiasThreshold: instance.gushiG5BiasThreshold ?? 0.12,
         });
       } else {
         this.trader.setStrategyParams(type, null);
@@ -835,6 +1017,8 @@ export class DashboardRuntime {
       initialCapital?: unknown; feeRate?: unknown; slippageRate?: unknown;
       trialCount?: unknown;
       mathRisk?: { garchEnabled?: unknown; kellyEnabled?: unknown; varEnabled?: unknown };
+      /** Sigmoid 天平回测开关（默认跟随设置页，参数取设置页 β/γ/阈值）。 */
+      sigmoidBalance?: { enabled?: unknown };
       kalmanFilter?: unknown;
       /** 最优停止可选出场（默认关，仅回测对比）。 */
       optimalStopping?: unknown;
@@ -898,7 +1082,7 @@ export class DashboardRuntime {
     // 数学风控：参数（目标波动/限额/回看）取设置页当前值，
     // 开关以回测弹窗勾选为准（未传则跟随设置页开关），与实盘同一计算口径。
     const boolOr = (value: unknown, fallback: boolean): boolean => (typeof value === "boolean" ? value : fallback);
-    return HistoryBacktestEngine.run(instance, candles, source, {
+    const result = HistoryBacktestEngine.run(instance, candles, source, {
       interval: backtestInterval,
       ...(parsed.initialCapital !== undefined ? { initialCapital: Number(parsed.initialCapital) } : {}),
       ...(parsed.feeRate !== undefined ? { feeRate: Number(parsed.feeRate) } : {}),
@@ -917,14 +1101,211 @@ export class DashboardRuntime {
         varLimitPct: this.globalSettings.varLimitPct,
         varLookbackBars: this.globalSettings.varLookbackBars,
       },
+      // 天平：弹窗勾选为准，未传跟随设置页开关（默认关）；β/γ/阈值取设置页。
+      sigmoidBalance: {
+        enabled: boolOr(parsed.sigmoidBalance?.enabled, this.globalSettings.sigmoidEnabled),
+        beta: this.globalSettings.sigmoidBeta,
+        gamma: this.globalSettings.sigmoidGamma,
+        minRebalancePct: this.globalSettings.sigmoidMinRebalancePct,
+      },
     }, warnings);
+    // 记住最近回测指标供 AI 数学上下文引用（夏普/Calmar/DSR）；只存摘要不存明细。
+    this.lastBacktestSummary = {
+      instanceName: result.instance.name,
+      symbol: result.instance.symbol,
+      interval: result.interval,
+      candleCount: result.candleCount,
+      returnPct: result.summary.returnPct,
+      maxDrawdownPct: result.summary.maxDrawdownPct,
+      totalTrades: result.summary.totalTrades,
+      winRatePct: result.summary.winRatePct,
+      profitFactor: result.summary.profitFactor,
+      metrics: result.summary.metrics,
+      latest: result.latest,
+      ranAt: Date.now(),
+    };
+    return result;
+  }
+
+
+  /**
+   * 进化实验室：启动 GA 参数进化（后台运行，立即返回任务状态）。
+   * 数据口径与历史回测一致：OKX 历史已收盘 K 线或 CSV 导入；
+   * 只评估产出挑战者，绝不下单、绝不改原实例、绝不自动上线。
+   */
+  public async startEvolution(body: string): Promise<unknown> {
+    const parsed = JSON.parse(body) as {
+      instanceId?: unknown; source?: unknown; csv?: unknown; interval?: unknown; limit?: unknown;
+      populationSize?: unknown; generations?: unknown; fatalDrawdownPct?: unknown; seed?: unknown;
+    };
+    const instance = this.strategyInstances.find((item) => item.id === parsed.instanceId);
+    if (!instance) throw new Error("策略实例不存在，请刷新策略列表后重试");
+    const interval = ChartInterval.normalizeBacktest(parsed.interval, instance.interval);
+    const source = parsed.source === "csv" ? "csv" : parsed.source === "okx" ? "okx" : null;
+    if (!source) throw new Error("数据来源无效，请选择 OKX 历史 K 线或 CSV 导入");
+    let candles: import("../data/types.js").Candle[];
+    if (source === "csv") {
+      if (typeof parsed.csv !== "string" || parsed.csv.trim().length === 0) {
+        throw new Error("请先选择 CSV 历史数据文件");
+      }
+      candles = CsvCandleParser.parse(parsed.csv).candles;
+    } else {
+      if (!this.runtime.client.loadHistoryCandles) throw new Error("当前交易客户端不支持历史 K 线拉取");
+      const limit = parsed.limit === undefined ? 3000 : Number(parsed.limit);
+      if (!Number.isFinite(limit) || limit < 390 || limit > 5000) {
+        throw new Error("进化拉取根数必须在 390 到 5000 之间（默认 3000）");
+      }
+      candles = await this.runtime.client.loadHistoryCandles(instance.symbol, interval, { limit: Math.floor(limit) });
+    }
+    const status = await this.evolutionService.start(instance, candles, interval, {
+      ...(parsed.populationSize !== undefined ? { populationSize: Number(parsed.populationSize) } : {}),
+      ...(parsed.generations !== undefined ? { generations: Number(parsed.generations) } : {}),
+      ...(parsed.fatalDrawdownPct !== undefined ? { fatalDrawdownPct: Number(parsed.fatalDrawdownPct) } : {}),
+      ...(parsed.seed !== undefined ? { seed: Number(parsed.seed) } : {}),
+    });
+    this.addActivity({
+      type: "system", title: "进化实验室已启动",
+      detail: `${instance.name} · ${instance.symbol} · ${interval} · ${candles.length} 根 K 线（只评估不下单，挑战者需人工晋升）`,
+    });
+    return { status, challengers: (await this.evolutionService.snapshot()).challengers };
+  }
+
+  /** 进化实验室查进度：任务状态 + 挑战者参数包列表。 */
+  public async evolutionSnapshot(): Promise<unknown> {
+    return this.evolutionService.snapshot();
+  }
+
+  /**
+   * 人工晋升挑战者：以来源实例为模板生成一条新实例（挑战者参数覆盖、
+   * 默认停用），原实例原样保留；启用与否由用户在策略页手动决定，
+   * 绝不自动上线。来源实例已删除时明确报错，不凭空造实例。
+   */
+  public async promoteChallenger(body: string): Promise<unknown> {
+    const parsed = JSON.parse(body) as { challengerId?: unknown };
+    const challenger = await this.evolutionService.findChallenger(parsed.challengerId);
+    const source = this.strategyInstances.find((item) => item.id === challenger.sourceInstanceId);
+    if (!source) throw new Error("来源实例已被删除，无法晋升；请丢弃该挑战者后对现有实例重新进化");
+    const now = Date.now();
+    const name = `${source.name}·进化`.slice(0, 40);
+    // 经模型校验组装：挑战者参数逐字段覆盖来源实例，其余（杠杆/方向等）沿用来源。
+    const input = StrategyInstanceModel.validateInput({ ...source, ...challenger.params, name });
+    const instance: StrategyInstance = {
+      ...input, id: StrategyInstanceModel.newId(), enabled: false, builtin: false,
+      createdAt: now, updatedAt: now,
+    };
+    await this.instanceStore.save(instance);
+    this.strategyInstances = [...this.strategyInstances, instance];
+    await this.evolutionService.markPromoted(challenger.id, instance.id);
+    this.addActivity({
+      type: "system", title: "挑战者已晋升为新实例",
+      detail: `${instance.name} · ${instance.symbol} · ${instance.interval}（默认停用，需手动启用）`,
+    });
+    return { state: this.state(), ...(await this.evolutionService.snapshot()) };
+  }
+
+  /** 丢弃挑战者参数包（保留记录可追溯）。 */
+  public async discardChallenger(body: string): Promise<unknown> {
+    const parsed = JSON.parse(body) as { challengerId?: unknown };
+    const challenger = await this.evolutionService.discard(parsed.challengerId);
+    this.addActivity({ type: "system", title: "挑战者已丢弃", detail: `${challenger.sourceInstanceName} 的进化参数包已丢弃` });
+    return this.evolutionService.snapshot();
+  }
+
+  /** 组装 AI 数学上下文：与数据模型 tab 同一份状态口径，聊天/审核/数学分析共用。 */
+  private aiMathContext(): Record<string, unknown> {
+    const snapshot = this.state();
+    return AiMathContextBuilder.build({
+      symbol: snapshot.symbol,
+      interval: snapshot.interval,
+      latestPrice: snapshot.market.latestPrice,
+      position: snapshot.position,
+      account: {
+        quoteAsset: snapshot.account.quoteAsset,
+        quoteFree: snapshot.account.quoteFree,
+        estimatedEquity: snapshot.account.estimatedEquity,
+      },
+      strategy: snapshot.strategy,
+      settings: snapshot.settings,
+      // AI 引用的马尔可夫矩阵以概率矩阵页所选周期为准（注明 interval），
+      // 标的已切换时旧矩阵作废、回退图表周期矩阵，防跨标的引用。
+      mathRisk: this.selectedMarkovView && this.selectedMarkovView.symbol === snapshot.symbol
+        ? { ...snapshot.settingsRuntime.mathRisk, markov: this.selectedMarkovView }
+        : snapshot.settingsRuntime.mathRisk,
+      executions: snapshot.executions,
+      strategyInstances: snapshot.strategyInstances.map((item) => ({
+        name: item.name, type: item.type, symbol: item.symbol, interval: item.interval,
+        enabled: item.enabled, running: item.running, kalmanSmoothing: item.kalmanSmoothing,
+        positionFraction: item.positionFraction, leverage: item.leverage,
+        buySignal: item.buySignal, sellSignal: item.sellSignal,
+      })),
+      automation: snapshot.automation,
+      dailyPnl: {
+        realized: snapshot.settingsRuntime.dailyRealizedPnl,
+        unrealized: snapshot.settingsRuntime.dailyUnrealizedPnl,
+        total: snapshot.settingsRuntime.dailyPnl,
+        dailyLossLimitReached: snapshot.settingsRuntime.dailyLossLimitReached,
+      },
+      lastBacktest: this.lastBacktestSummary,
+    });
+  }
+
+  /**
+   * AI 数学分析（一键/定时共用）：组装数学上下文 -> AI 结构化五段分析 ->
+   * 结果进状态推送与活动日志。只分析不下单；防并发复用同一 Promise；
+   * AI 未启用/输出不合规时抛中文错误（定时触发则只写日志不刷屏重试）。
+   */
+  public async analyzeMathWithAi(trigger: "manual" | "scheduled" = "manual"): Promise<DashboardState> {
+    if (this.aiMathInFlight) {
+      await this.aiMathInFlight.catch(() => undefined);
+      return this.state();
+    }
+    const snapshot = this.state();
+    this.aiMathInFlight = this.aiAdvisor.analyzeMath(this.aiMathContext(), {
+      symbol: snapshot.symbol,
+      interval: snapshot.interval,
+      trigger,
+    });
+    try {
+      const analysis = await this.aiMathInFlight;
+      this.aiMathAnalysis = analysis;
+      this.aiMathAnalysisHistory = [analysis, ...this.aiMathAnalysisHistory].slice(0, 10);
+      this.addActivity({
+        type: "ai",
+        title: trigger === "scheduled" ? "AI 数学分析（定时）" : "AI 数学分析",
+        detail: `${analysis.symbol} · ${analysis.interval}：${analysis.summary}`,
+      });
+      this.broadcast();
+      return this.state();
+    } finally {
+      this.aiMathInFlight = null;
+    }
+  }
+
+  /** 按设置重排 AI 数学分析定时器：开关关或已停机则清除；间隔分钟转毫秒。 */
+  private rescheduleAiMathAnalysis(): void {
+    if (this.aiMathTimer) clearInterval(this.aiMathTimer);
+    this.aiMathTimer = null;
+    if (!this.globalSettings.aiMathAutoAnalysisEnabled || this.stopped) return;
+    const intervalMs = Math.max(5, this.globalSettings.aiMathAutoAnalysisIntervalMinutes) * 60_000;
+    this.aiMathTimer = setInterval(() => {
+      // 定时分析失败只写日志（AI 未启用/配额等），不重试不刷屏，下个周期再试。
+      void this.analyzeMathWithAi("scheduled").catch((error: unknown) => {
+        this.addActivity({
+          type: "ai",
+          title: "AI 数学分析（定时）失败",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+        this.broadcast();
+      });
+    }, intervalMs);
+    this.aiMathTimer.unref?.();
   }
 
   public async chatWithAi(body: string): Promise<{ answer: string }> {
     const parsed = JSON.parse(body) as { message?: unknown };
     if (typeof parsed.message !== "string" || parsed.message.trim().length === 0) throw new Error("请输入要询问 AI 的内容");
     const snapshot = this.state();
-    const answer = await this.aiAdvisor.chat(parsed.message.trim(), { symbol: snapshot.symbol, latestPrice: snapshot.market.latestPrice, position: snapshot.position, orders: snapshot.orders.slice(0, 20), account: { quoteAsset: snapshot.account.quoteAsset, quoteFree: snapshot.account.quoteFree, estimatedEquity: snapshot.account.estimatedEquity } });
+    const answer = await this.aiAdvisor.chat(parsed.message.trim(), { symbol: snapshot.symbol, latestPrice: snapshot.market.latestPrice, position: snapshot.position, orders: snapshot.orders.slice(0, 20), account: { quoteAsset: snapshot.account.quoteAsset, quoteFree: snapshot.account.quoteFree, estimatedEquity: snapshot.account.estimatedEquity }, mathContext: this.aiMathContext() });
     return { answer };
   }
 
@@ -932,7 +1313,7 @@ export class DashboardRuntime {
     this.assertTradingReady();
     return this.enqueueLifecycle(async () => {
       this.assertTradingReady();
-      const parsed = JSON.parse(body) as { strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown };
+      const parsed = JSON.parse(body) as { strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown; direction?: unknown };
       const input = this.parseManualInput(parsed);
       try {
         if (input.interval !== (this.runtime.client.interval ?? this.runtime.interval)) {
@@ -955,10 +1336,12 @@ export class DashboardRuntime {
     this.assertTradingReady();
     await this.enqueueLifecycle(async () => {
       this.assertTradingReady();
-      const parsed = JSON.parse(body) as { side?: unknown; strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown };
-      const side = parsed.side === "BUY" || parsed.side === "SELL" ? parsed.side : null;
+      const parsed = JSON.parse(body) as { side?: unknown; strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown; direction?: unknown };
+      // BUY=开多、SHORT=开空、SELL=平仓（平多/平空按持仓方向）。
+      const side = parsed.side === "BUY" || parsed.side === "SELL" || parsed.side === "SHORT" ? parsed.side : null;
       if (!side) throw new Error("交易方向无效");
-      if (side === "BUY") {
+      if (side === "SHORT") parsed.direction = "short";
+      if (side === "BUY" || side === "SHORT") {
         if (parsed.strategyId !== "gushi-ma") throw new Error("买入前必须选择有效策略");
         const interval = typeof parsed.interval === "string" ? parsed.interval : "";
         if (!["1h", "1d", "1w", "1M"].includes(interval)) throw new Error("葛氏策略手动交易只支持 1h / 1d / 1w / 1M 周期");
@@ -982,17 +1365,18 @@ export class DashboardRuntime {
   }
 
 
-  private parseManualInput(parsed: { strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown }): { strategyId?: never; interval: string; leverage: number; marginAmount: number; contracts?: number } {
+  private parseManualInput(parsed: { strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown; direction?: unknown }): { strategyId?: never; interval: string; leverage: number; marginAmount: number; contracts?: number; direction: "long" | "short" } {
     if (parsed.strategyId !== "gushi-ma") throw new Error("买入前必须选择有效策略");
     const interval = typeof parsed.interval === "string" ? parsed.interval : "";
     if (!["1h", "1d", "1w", "1M"].includes(interval)) throw new Error("葛氏策略手动交易只支持 1h / 1d / 1w / 1M 周期");
     const leverage = Number(parsed.leverage); const marginAmount = Number(parsed.marginAmount); const contracts = parsed.contracts === undefined || parsed.contracts === "" ? undefined : Number(parsed.contracts);
     if (!Number.isInteger(leverage) || leverage < 1 || leverage > 100) throw new Error("杠杆必须是 1 到 100 的整数");
     if (!Number.isFinite(marginAmount) || marginAmount <= 0 || (contracts !== undefined && (!Number.isFinite(contracts) || contracts <= 0))) throw new Error("下单数量参数无效");
-    return { interval, leverage, marginAmount, ...(contracts !== undefined ? { contracts } : {}) };
+    if (parsed.direction !== undefined && parsed.direction !== "long" && parsed.direction !== "short") throw new Error("手动开仓方向无效（long=开多，short=开空）");
+    return { interval, leverage, marginAmount, direction: parsed.direction === "short" ? "short" : "long", ...(contracts !== undefined ? { contracts } : {}) };
   }
 
-  private manualFingerprint(input: { interval: string; leverage: number; marginAmount: number; contracts?: number }): string { return JSON.stringify(input); }
+  private manualFingerprint(input: { interval: string; leverage: number; marginAmount: number; contracts?: number; direction?: "long" | "short" }): string { return JSON.stringify({ direction: "long", ...input }); }
 
   public async switchSymbol(body: string): Promise<void> {
     let parsed: { symbol?: unknown };
@@ -1022,7 +1406,8 @@ export class DashboardRuntime {
     this.clients.add(socket);
     socket.send(JSON.stringify({ type: "state", payload: this.state() }));
     socket.on("close", () => this.clients.delete(socket));
-    socket.on("error", () => this.clients.delete(socket));
+    // 断连类错误（EPIPE 等）直接剔除并终止，避免半开连接继续被广播写入。
+    socket.on("error", () => { this.clients.delete(socket); socket.terminate(); });
   }
 
   public async stop(): Promise<void> {
@@ -1036,6 +1421,8 @@ export class DashboardRuntime {
     this.startupTimer = null;
     if (this.refreshTimer) clearInterval(this.refreshTimer);
     this.refreshTimer = null;
+    if (this.aiMathTimer) clearInterval(this.aiMathTimer);
+    this.aiMathTimer = null;
     await this.lifecycleChain;
     await this.trader.stop();
     await this.repository?.close();
@@ -1044,10 +1431,10 @@ export class DashboardRuntime {
   }
 
   private async handleOrderAction(action: import("../live/live-trader.js").LiveTraderAction): Promise<void> {
-    const order: PersistedOrder = { exchangeOrderId: action.exchangeOrderId, strategyId: action.strategyId, strategyName: this.trader.strategyNames[action.strategyId], strategyVersion: "1.0.0", platform: this.runtime.platform, mode: this.runtime.mode, symbol: this.trader.symbol, interval: this.runtime.client.interval ?? this.runtime.interval, side: action.side, quantity: action.quantity, price: action.price, reason: action.reason, executedAt: action.timestamp, ...(action.entryOrderId ? { entryOrderId: action.entryOrderId } : {}), ...(action.realizedProfit !== undefined ? { realizedProfit: action.realizedProfit } : {}), ...(action.realizedProfitPercent !== undefined ? { realizedProfitPercent: action.realizedProfitPercent } : {}) };
+    const order: PersistedOrder = { exchangeOrderId: action.exchangeOrderId, strategyId: action.strategyId, strategyName: this.trader.strategyNames[action.strategyId], strategyVersion: "1.0.0", platform: this.runtime.platform, mode: this.runtime.mode, symbol: this.trader.symbol, interval: this.runtime.client.interval ?? this.runtime.interval, side: action.side, ...(action.positionSide ? { positionSide: action.positionSide } : {}), quantity: action.quantity, price: action.price, reason: action.reason, executedAt: action.timestamp, ...(action.entryOrderId ? { entryOrderId: action.entryOrderId } : {}), ...(action.realizedProfit !== undefined ? { realizedProfit: action.realizedProfit } : {}), ...(action.realizedProfitPercent !== undefined ? { realizedProfitPercent: action.realizedProfitPercent } : {}) };
     await this.repository?.saveOrder(order);
     await this.refreshPerformance();
-    if (action.side !== "SELL" || action.realizedProfit === undefined || !action.entryOrderId || !this.aiAdvisor.enabled) return;
+    if (action.realizedProfit === undefined || !action.entryOrderId || !this.aiAdvisor.enabled) return;
     const entry = this.orders.find((item) => item.exchangeOrderId === action.entryOrderId) ?? (this.repository ? await this.findPersistedEntryOrder(action.entryOrderId) : null);
     if (!entry) return;
     const priorReviews = this.repository ? await this.repository.loadTradeOutcomeReviews(10, action.strategyId) : [];
@@ -1062,11 +1449,11 @@ export class DashboardRuntime {
     const action = status.lastAction;
     if (action && action.timestamp > this.previousActionTimestamp) {
       this.previousActionTimestamp = action.timestamp;
-      this.orders = [{ id: this.activityId + 1, exchangeOrderId: action.exchangeOrderId, strategyId: action.strategyId, strategyName: this.trader.strategyNames[action.strategyId], symbol: this.trader.symbol, side: action.side, quantity: action.quantity, price: action.price, reason: action.reason, timestamp: action.timestamp, ...(action.realizedProfit !== undefined ? { realizedProfit: action.realizedProfit } : {}), ...(action.realizedProfitPercent !== undefined ? { realizedProfitPercent: action.realizedProfitPercent } : {}) }, ...this.orders].slice(0, 100);
+      this.orders = [{ id: this.activityId + 1, exchangeOrderId: action.exchangeOrderId, strategyId: action.strategyId, strategyName: this.trader.strategyNames[action.strategyId], symbol: this.trader.symbol, side: action.side, ...(action.positionSide ? { positionSide: action.positionSide } : {}), quantity: action.quantity, price: action.price, reason: action.reason, timestamp: action.timestamp, ...(action.realizedProfit !== undefined ? { realizedProfit: action.realizedProfit } : {}), ...(action.realizedProfitPercent !== undefined ? { realizedProfitPercent: action.realizedProfitPercent } : {}) }, ...this.orders].slice(0, 100);
       this.addActivity({
         type: "order",
         side: action.side,
-        title: `${action.side === "BUY" ? "买入" : "卖出"} ${this.trader.symbol}`,
+        title: `${action.positionSide === "short" ? (action.realizedProfit !== undefined ? "平空" : "开空") : action.realizedProfit !== undefined ? "平多" : "开多"} ${this.trader.symbol}`,
         detail: `${DashboardHttp.formatNumber(action.quantity)} · ${DashboardHttp.formatNumber(action.price)} · ${action.reason}`,
       });
     }
@@ -1128,12 +1515,13 @@ export class DashboardRuntime {
       { id: "gushi-ma", name: "葛氏八法则 · MA 趋势", category: "趋势" },
       { id: "macd-kdj-momentum", name: "MACD + KDJ 动量策略", category: "动量" },
       { id: "ou-mean-reversion", name: "OU 均值回归 · 震荡", category: "均值回归" },
+      { id: "ema-fractal", name: "EMA20/50/100 + 威廉分型 · 5分钟", category: "趋势" },
     ] as const;
     return summaries.map((definition) => {
       const evaluation = status.strategyEvaluations[definition.id];
       const performance = this.strategyPerformance.get(definition.id);
       const ownsPosition = status.positionStrategyId === definition.id;
-      const unrealizedProfit = ownsPosition && status.position ? ((status.latestCandle?.close ?? status.position.entryPrice) - status.position.entryPrice) * status.position.quantity : 0;
+      const unrealizedProfit = ownsPosition && status.position ? (status.position.side === "short" ? -1 : 1) * ((status.latestCandle?.close ?? status.position.entryPrice) - status.position.entryPrice) * status.position.quantity : 0;
       const unrealizedPercent = ownsPosition && status.position && status.position.entryPrice > 0 ? unrealizedProfit / (status.position.entryPrice * status.position.quantity) * 100 : 0;
       return { id: definition.id, name: definition.name, version: "1.0.0", category: definition.category, status: this.enabledStrategyIds.has(definition.id) && status.marketConnected ? "running" as const : "stopped" as const, executionSupported: true, profit: (performance?.realizedProfit ?? 0) + unrealizedProfit, profitPercent: (performance?.realizedProfitPercent ?? 0) + unrealizedPercent, orderCount: this.orders.filter((order) => order.strategyId === definition.id).length, buySignal: evaluation?.signal.buy ?? null, sellSignal: evaluation?.signal.sell ?? null };
     });
@@ -1142,14 +1530,14 @@ export class DashboardRuntime {
   private strategyExecutions(status: LiveTraderStatus): import("./dashboard-types.js").StrategyExecution[] {
     return this.strategySummaries(status).map((summary) => {
       const strategyOrders = this.orders.filter((order) => order.strategyId === summary.id);
-      const exits = strategyOrders.filter((order) => order.side === "SELL" && order.realizedProfit !== undefined);
+      const exits = strategyOrders.filter((order) => order.realizedProfit !== undefined);
       const realizedProfit = exits.reduce((sum, order) => sum + (order.realizedProfit ?? 0), 0);
       const winners = exits.filter((order) => (order.realizedProfit ?? 0) > 0).length;
       const losers = exits.filter((order) => (order.realizedProfit ?? 0) < 0).length;
       const grossProfit = exits.filter((order) => (order.realizedProfit ?? 0) > 0).reduce((sum, order) => sum + (order.realizedProfit ?? 0), 0);
       const grossLoss = Math.abs(exits.filter((order) => (order.realizedProfit ?? 0) < 0).reduce((sum, order) => sum + (order.realizedProfit ?? 0), 0));
       const position = status.positionStrategyId === summary.id ? status.position : null;
-      const unrealizedProfit = position ? ((status.latestCandle?.close ?? position.entryPrice) - position.entryPrice) * position.quantity : 0;
+      const unrealizedProfit = position ? (position.side === "short" ? -1 : 1) * ((status.latestCandle?.close ?? position.entryPrice) - position.entryPrice) * position.quantity : 0;
       return { strategyId: summary.id, strategyName: summary.name, symbol: this.trader.symbol, interval: this.runtime.client.interval ?? this.runtime.interval, status: summary.status, executionSupported: summary.executionSupported, startedAt: this.enabledStrategyIds.has(summary.id) ? (this.activity.find((item) => item.title === "策略自动交易已启动")?.at ?? null) : null, lastSignal: summary.buySignal ?? summary.sellSignal, position, realizedProfit, unrealizedProfit, completedTrades: exits.length, winningTrades: winners, losingTrades: losers, winRatePct: exits.length ? winners / exits.length * 100 : 0, profitFactor: grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? Number.POSITIVE_INFINITY : 0, lastActionAt: strategyOrders[0]?.timestamp ?? null };
     });
   }
@@ -1160,7 +1548,7 @@ export class DashboardRuntime {
     const candle = status.latestCandle;
     const position = status.position;
     const markPrice = candle?.close ?? 0;
-    const unrealizedProfit = position ? (markPrice - position.entryPrice) * position.quantity : 0;
+    const unrealizedProfit = position ? (position.side === "short" ? -1 : 1) * (markPrice - position.entryPrice) * position.quantity : 0;
     const terminationCondition = position ? `固定止损 ${(this.runtime.config.strategy.stopLossPct * 100).toFixed(2)}% · 移动止损 ${(this.runtime.config.strategy.trailingStopPct * 100).toFixed(2)}% · 峰值激活 ${(this.runtime.config.strategy.trailingActivationProfit * 100).toFixed(2)}%` : "无持仓：等待策略入场信号";
     try { await this.repository.saveMonitorSnapshot({ strategyId: "gushi-ma", symbol: this.trader.symbol, interval: this.runtime.client.interval ?? this.runtime.interval, timestamp: Date.now(), equity: this.state().account.estimatedEquity, unrealizedProfit, positionQuantity: position?.quantity ?? 0, entryPrice: position?.entryPrice ?? 0, markPrice, terminationCondition, signal: status.latestEvaluation?.signal.buy ?? status.latestEvaluation?.signal.sell ?? "NONE" }); } catch (error) { logger.warn(`策略监控快照保存失败：${error instanceof Error ? error.message : String(error)}`); }
   }
@@ -1172,7 +1560,7 @@ export class DashboardRuntime {
   }
 
   private toDashboardOrder(order: PersistedOrder, index: number): DashboardOrder {
-    return { id: index + 1, exchangeOrderId: order.exchangeOrderId, strategyId: order.strategyId, strategyName: order.strategyName, symbol: order.symbol, side: order.side, quantity: order.quantity, price: order.price, reason: order.reason, timestamp: order.executedAt, ...(order.realizedProfit !== undefined ? { realizedProfit: order.realizedProfit } : {}), ...(order.realizedProfitPercent !== undefined ? { realizedProfitPercent: order.realizedProfitPercent } : {}) };
+    return { id: index + 1, exchangeOrderId: order.exchangeOrderId, strategyId: order.strategyId, strategyName: order.strategyName, symbol: order.symbol, side: order.side, ...(order.positionSide ? { positionSide: order.positionSide } : {}), quantity: order.quantity, price: order.price, reason: order.reason, timestamp: order.executedAt, ...(order.realizedProfit !== undefined ? { realizedProfit: order.realizedProfit } : {}), ...(order.realizedProfitPercent !== undefined ? { realizedProfitPercent: order.realizedProfitPercent } : {}) };
   }
 
   private addActivity(input: Omit<DashboardActivity, "id" | "at">): void {
@@ -1183,7 +1571,11 @@ export class DashboardRuntime {
   private broadcast(): void {
     const message = JSON.stringify({ type: "state", payload: this.state() });
     for (const socket of this.clients) {
-      if (socket.readyState === WebSocket.OPEN) socket.send(message);
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      // 发送失败（客户端已断开）立即剔除，不等 close 事件，避免反复写死连接。
+      socket.send(message, (error) => {
+        if (error) { this.clients.delete(socket); socket.terminate(); }
+      });
     }
   }
 }

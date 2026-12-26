@@ -29,11 +29,17 @@ export class OrdersTable extends Component<{ state: DashboardState; limit?: numb
               <tr><th>时间</th><th className="align-left">策略</th><th className="align-left">方向</th><th>数量</th><th>价格</th><th className="align-left">原因</th><th>已实现盈亏</th></tr>
             </thead>
             <tbody>
-              {orders.map((order) => (
+              {orders.map((order) => {
+                // 仓位方向：新订单带 positionSide，旧订单按 reason 编码推断。
+                const positionSide = order.positionSide ?? (/开空|平空|SHORT/.test(order.reason) ? "short" : "long");
+                const actionLabel = order.realizedProfit !== undefined
+                  ? (positionSide === "short" ? "平空" : "平多")
+                  : (positionSide === "short" ? "开空" : "开多");
+                return (
                 <tr key={order.id}>
                   <td className="small muted">{FormatService.time(order.timestamp)}</td>
                   <td className="align-left">{order.strategyName}</td>
-                  <td className={`align-left ${order.side === "BUY" ? "up" : "down"}`}>{order.side === "BUY" ? "买入" : "卖出"}</td>
+                  <td className="align-left"><span className={`badge ${positionSide === "long" ? "up" : "down"}`}>{actionLabel}</span></td>
                   <td>{FormatService.quantity(order.quantity)}</td>
                   <td>{FormatService.price(order.price)}</td>
                   <td className="small align-left wrap-cell">{order.reason}</td>
@@ -41,7 +47,8 @@ export class OrdersTable extends Component<{ state: DashboardState; limit?: numb
                     {order.realizedProfit === undefined ? "--" : `${FormatService.signed(order.realizedProfit)}（${FormatService.percent(order.realizedProfitPercent)}）`}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
           </div>

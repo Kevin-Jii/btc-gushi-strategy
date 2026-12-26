@@ -40,17 +40,21 @@ export type GushiSellSignal = "G5" | "G6" | "G7" | "G8" | null;
 export interface StrategySignal {
   buy: GushiBuySignal;
   sell: GushiSellSignal;
-
+  /** 做空入场信号（如 EMA_FRACTAL_SHORT）；无做空规则的策略恒为 null/缺失，绝不编造。 */
+  shortEntry?: string | null;
+  shortEntryReason?: string;
   buyReason?: string;
   sellReason?: string;
 }
 
 export interface Position {
-  side: "long";
+  /** 持仓方向：long=多头，short=空头（净仓模式下同一标的至多一个方向）。 */
+  side: "long" | "short";
   entryPrice: number;
   quantity: number;
   entryTimestamp: number;
   entryBarIndex: number;
+  /** 有利极值：多头为最高价、空头为最低价（移动止损镜像用，字段名沿用兼容存量）。 */
   peakPrice: number;
 }
 

@@ -8,9 +8,12 @@ import { ChatOpenAI } from "@langchain/openai";
 import { z } from "zod";
 import type {
   AiDecisionMode,
+  AiMathAnalysis,
   AiReviewInput,
   AiValidation,
 } from "./ai-types.js";
+import { AiMathContextBuilder } from "./math-context.js";
+import { AiMathAnalysisParser } from "./math-analysis-parser.js";
 import {
   sanitizeModelValidation,
   type LangChainAdvisorConfig,
@@ -44,6 +47,9 @@ const validationSchema = z.object({
 });
 
 type ModelValidation = z.infer<typeof validationSchema>;
+
+// AI 数学分析输出改走 AiMathAnalysisParser 容错解析（见 math-analysis-parser.ts）：
+// 原严格 Zod 校验会因 Markdown 围栏/超长段落/置信度百分比写法整单报错。
 
 /** 使用 LangChain 结构化输出持续复核策略，不直接拥有下单工具。 */
 export class LangChainAdvisor {
@@ -325,6 +331,12 @@ export class LangChainAdvisor {
     invalidation：
     只写最关键的失效条件。
 
+    数学模型上下文（用户消息 mathContext）使用规则：
+    - 必须引用具体数字审核风险与仓位一致性：GARCH 预测波动与缩放因子、Kelly 上限与样本数、VaR/CVaR 与限额、EVT 尾部、卡尔曼偏离、OU z/半衰期；
+    - 字段为 null 或在 missingData 中表示无数据，必须明说样本不足，禁止编造；
+    - 开关为关的模型只作读数参考，不参与实盘定仓/拦截，不得假装已生效；
+    - 数学模型不能创造 BUY、不能推翻确定性规则与止损，只能作为 PASS/VETO 的风险证据。
+
     如果用户消息包含手动下单意图，必须额外评估保证金金额、杠杆和合约张数是否与账户可用余额及风险状态相称。此时必须在 JSON 中输出 positionSizingApproved（只能是 true 或 false），以及三个仓位参数建议：recommendedMargin、recommendedContracts、recommendedLeverage。建议必须基于用户提供的可用余额、最新价格、名义价值、持仓和风险状态；不能凭空扩大风险。即使确定性策略没有买入信号，也可以单独判断本次手动仓位是否合理；但 allowEntry 仍必须为 false。AI 只能审核和建议，不能创建订单。
     
     不要输出：
@@ -372,6 +384,9 @@ export class LangChainAdvisor {
 
     手动下单意图（如果为空表示策略自动审核）：
     {tradeIntent}
+
+    数学模型实时上下文（只读，口径见 system 数学模型使用规则）：
+    {mathContext}
     
     请严格按照 system 规则进行审核。
     
@@ -407,11 +422,12 @@ export class LangChainAdvisor {
     }
   }
 
-  public async chat(message: string, context: { symbol: string; latestPrice: number; position: unknown; orders: unknown[]; account: unknown }): Promise<string> {
+  public async chat(message: string, context: { symbol: string; latestPrice: number; position: unknown; orders: unknown[]; account: unknown; mathContext?: Record<string, unknown> }): Promise<string> {
     if (!this.enabled || !this.chatModel) throw new Error("AI 未启用");
+    const mathText = context.mathContext ? `\n${AiMathContextBuilder.promptText(context.mathContext)}` : "";
     const response = await this.chatModel.invoke([
-      ["system", "你是交易终端的只读 AI 监控助手。只能根据提供的实时账户、持仓、订单和行情回答。不得创建、修改或确认订单；不要索要 API 密钥。请只输出合法 JSON，格式必须是 {\"answer\":\"你的中文回答\"}，不要输出 Markdown 或 JSON 代码块。回答简洁，指出风险和需要用户确认的事项。"],
-      ["human", `用户问题：${message}\n实时上下文：${JSON.stringify(context)}\n请返回合法 JSON。`],
+      ["system", "你是交易终端的只读 AI 监控助手。只能根据提供的实时账户、持仓、订单、行情与数学模型上下文回答；涉及波动/仓位/风险时必须引用数学模型具体数字，无数据明说样本不足、禁止编造。不得创建、修改或确认订单；不要索要 API 密钥。请只输出合法 JSON，格式必须是 {\"answer\":\"你的中文回答\"}，不要输出 Markdown 或 JSON 代码块。回答简洁，指出风险和需要用户确认的事项。"],
+      ["human", `用户问题：${message}\n实时上下文：${JSON.stringify(context)}${mathText}\n请返回合法 JSON。`],
     ]);
     const content = typeof response.content === "string" ? response.content : JSON.stringify(response.content);
     try {
@@ -421,6 +437,44 @@ export class LangChainAdvisor {
       // 兼容非 JSON 模型或兼容服务的普通文本回退。
     }
     return content;
+  }
+
+  /**
+   * AI 数学分析：一键/定时把数学模型上下文交给 AI 做结构化五段分析。
+   * 只分析建议、不下单、不改开关；输出经 AiMathAnalysisParser 容错解析
+   * （Markdown 围栏/超长/置信度百分比/中文字段名/纯文本分段都能接住），
+   * 实在解析不出返回可读降级结果并打日志，不再整单报错让用户重试。
+   * 上下文由 AiMathContextBuilder 组装。
+   */
+  public async analyzeMath(
+    context: Record<string, unknown>,
+    meta: { symbol: string; interval: string; trigger: "manual" | "scheduled" },
+  ): Promise<AiMathAnalysis> {
+    if (!this.enabled || !this.chatModel) throw new Error("AI 未启用：请先在后端配置 AI 模型（沿用现有配置方式）");
+    const response = await this.chatModel.invoke([
+      ["system", "你是量化系统的只读数学模型分析师。只能根据提供的数学模型实时上下文分析，禁止外部信息与价格预测；必须引用具体数字（GARCH 波动/缩放、Kelly 上限与样本、VaR/CVaR 与限额、EVT 尾部、卡尔曼偏离、OU z/半衰期、绩效与回测指标），null/missingData 表示无数据必须明说、禁止编造；开关为关的模型只作读数参考。只给分析与仓位建议，不能下单、不能改开关、不能创造交易信号。请只输出合法 JSON，不要 Markdown 代码块，格式示例：{\"summary\":\"一句话结论\",\"currentState\":\"当前状态\",\"risk\":\"风险\",\"positionAdvice\":\"仓位建议\",\"signalConsistency\":\"信号一致性\",\"cautions\":[\"注意事项\"],\"confidence\":0.8}。每段不超过 300 字，confidence 必须是 0 到 1 的小数（不要写百分比）。"],
+      ["human", `请对当前数学模型状态做结构化分析（${meta.symbol} · ${meta.interval}）。\n${AiMathContextBuilder.promptText(context)}\n请返回合法 JSON。`],
+    ]);
+    const parsed = AiMathAnalysisParser.parse(response.content);
+    if (parsed.degraded || parsed.warnings.length > 0) {
+      // 降级/容错修正打日志：含脱敏截断的原始输出摘要，便于排查模型格式问题。
+      console.warn(
+        `[AI数学分析] 输出容错处理 degraded=${parsed.degraded} warnings=${parsed.warnings.join("；")} raw=${AiMathAnalysisParser.summarizeRaw(response.content)}`,
+      );
+    }
+    const { degraded: _degraded, warnings: _warnings, ...analysis } = parsed;
+    return {
+      ...analysis,
+      cautions: parsed.degraded
+        ? ["AI 输出格式异常，本次为降级展示，结论仅供参考。", ...analysis.cautions].slice(0, 8)
+        : analysis.cautions,
+      generatedAt: Date.now(),
+      trigger: meta.trigger,
+      symbol: meta.symbol,
+      interval: meta.interval,
+      source: "langchain",
+      model: this.modelName,
+    };
   }
 
   public isVetoMode(): boolean {
@@ -466,6 +520,9 @@ export class LangChainAdvisor {
         }),
         position: JSON.stringify(input.position),
         tradeIntent: JSON.stringify(input.tradeIntent ?? null),
+        mathContext: input.mathContext && typeof input.mathContext === "object"
+          ? AiMathContextBuilder.promptText(input.mathContext as Record<string, unknown>)
+          : "无数学模型上下文（本次审核未提供，相关风险项按数据不足处理，禁止编造）",
         recentOrders: JSON.stringify(input.recentOrders ?? []),
       });
       const result = this.parseModelResult(rawResult);

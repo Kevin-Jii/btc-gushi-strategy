@@ -42,9 +42,11 @@ function instance(type: StrategyInstance["type"]): StrategyInstance {
     leverage: 3,
     stopLossPct: 0.08,
     trailingStopPct: 0.08,
+    takeProfitPct: 0,
     ouLookbackBars: 60, ouEntryZ: 2, ouExitZ: 0, ouMaxHalfLifeBars: 30,
     macdKdjVolumeMultiplier: 1.2, macdKdjKdjOversold: 35, macdKdjJOversold: 20,
-    macdKdjRequireDifPositive: true, macdKdjRequireKdjOversold: true, kalmanSmoothing: false,
+    macdKdjRequireDifPositive: true, macdKdjRequireKdjOversold: true, kalmanSmoothing: false, direction: "long",
+    gushiFastMA: 20, gushiMidMA: 60, gushiSlowMA: 120, gushiVolumeMultiplier: 1.1, gushiG4BiasThreshold: 0.08, gushiG5BiasThreshold: 0.12,
     builtin: false,
     createdAt: 0,
     updatedAt: 0,
@@ -198,4 +200,31 @@ console.log("history-backtest.test.ts 全部通过");
   assert.equal(relaxed.instance.macdKdjRequireKdjOversold, false);
   assert.equal(relaxed.summary.finalEquity, relaxedAgain.summary.finalEquity, "放宽参数回测可复现");
   assert.ok(relaxed.summary.buySignals >= strict.summary.buySignals, "放宽后买入形态不少于默认");
+}
+
+// 9) Sigmoid 天平（第二阶段）：默认关与基线逐位一致，开时可复现且统计调仓。
+{
+  const candles = syntheticCandles(600);
+  const off = HistoryBacktestEngine.run(instance("gushi-ma"), candles, "csv", {});
+  const offExplicit = HistoryBacktestEngine.run(instance("gushi-ma"), candles, "csv", {
+    sigmoidBalance: { enabled: false, beta: 2, gamma: 1, minRebalancePct: 5 },
+  });
+  assert.equal(off.summary.sigmoidBalance.enabled, false, "天平默认关");
+  assert.equal(off.summary.sigmoidBalance.rebalances, 0);
+  assert.equal(off.summary.finalEquity, offExplicit.summary.finalEquity, "天平关时与基线逐位一致");
+  const on = HistoryBacktestEngine.run(instance("gushi-ma"), candles, "csv", {
+    sigmoidBalance: { enabled: true, beta: 2, gamma: 1, minRebalancePct: 5 },
+  });
+  const onAgain = HistoryBacktestEngine.run(instance("gushi-ma"), candles, "csv", {
+    sigmoidBalance: { enabled: true, beta: 2, gamma: 1, minRebalancePct: 5 },
+  });
+  assert.equal(on.summary.sigmoidBalance.enabled, true);
+  assert.equal(on.summary.finalEquity, onAgain.summary.finalEquity, "天平回测可复现（无随机/未来数据）");
+  assert.ok(on.summary.sigmoidBalance.rebalanceFees >= 0);
+  assert.ok(on.methodology.some((line) => line.includes("Sigmoid 动态天平已开启")), "方法论明示天平口径");
+  assert.throws(
+    () => HistoryBacktestEngine.run(instance("gushi-ma"), candles, "csv", { sigmoidBalance: { enabled: true, beta: 99 } }),
+    /β/, "非法 β 明确报错不静默修正",
+  );
+  console.log("sigmoid backtest ok");
 }

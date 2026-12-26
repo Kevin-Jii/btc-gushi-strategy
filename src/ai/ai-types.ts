@@ -49,6 +49,30 @@ export interface AiTradeOutcomeReview {
   source: "langchain" | "error";
 }
 
+/** AI 数学分析结果：只分析建议不下单，结构化五段 + 置信度。 */
+export interface AiMathAnalysis {
+  generatedAt: number;
+  /** 触发方式：手动一键 / 定时自动（开关默认关）。 */
+  trigger: "manual" | "scheduled";
+  symbol: string;
+  interval: string;
+  /** 一句话结论。 */
+  summary: string;
+  /** 当前状态：引用模型读数说明波动/趋势/均值回归位置。 */
+  currentState: string;
+  /** 风险：VaR/CVaR/EVT/回撤与开关状态下的真实风险暴露。 */
+  risk: string;
+  /** 仓位建议：结合 GARCH 缩放/Kelly 上限/VaR 限额，只建议不下单。 */
+  positionAdvice: string;
+  /** 信号一致性：策略信号与卡尔曼/OU/趋势是否互相印证或矛盾。 */
+  signalConsistency: string;
+  /** 注意事项：无数据项、开关未开、样本不足等。 */
+  cautions: string[];
+  confidence: number;
+  source: "langchain" | "error";
+  model: string;
+}
+
 export interface AiReviewInput {
   symbol: string;
   platform: string;
@@ -58,6 +82,8 @@ export interface AiReviewInput {
   evaluation: StrategyEvaluation;
   position: Position | null;
   tradeIntent?: AiTradeIntent;
+  /** 数学模型实时上下文（AiMathContextBuilder 组装）：只作风险/仓位一致性审核，不创造信号。 */
+  mathContext?: unknown;
   recentOrders?: Array<{
     exchangeOrderId: string;
     side: "BUY" | "SELL";

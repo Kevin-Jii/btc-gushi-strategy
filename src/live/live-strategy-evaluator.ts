@@ -15,7 +15,7 @@
  *   开关切换必须重置该策略状态并由调用方重放历史，避免同一引擎
  *   增量状态混入平滑/未平滑两种输入。
  */
-import type { StrategyConfig } from "../config/strategy.config.js";
+import { createStrategyConfig, type StrategyConfig } from "../config/strategy.config.js";
 import type { Candle, StrategySignal as DataStrategySignal } from "../data/types.js";
 import { StrategyEngine, type StrategyEvaluation } from "../strategies/strategy.js";
 import { evaluateMacdKdj, shouldBuy as shouldBuyMacdKdj, shouldSell as shouldSellMacdKdj } from "../strategies/macd-kdj/macd-kdj-rules.js";
@@ -24,6 +24,7 @@ import type { MacdKdjSnapshot } from "../strategies/macd-kdj/macd-kdj-types.js";
 import { OuMeanReversion, defaultOuConfig, type OuMeanReversionConfig, type OuSnapshot } from "../math-models/ou-mean-reversion.js";
 import { KalmanTrendFilter } from "../math-models/kalman-filter.js";
 import type { StrategyType } from "../strategies/strategy-instance.js";
+import { EmaFractalRules, type EmaFractalSnapshot } from "../strategies/ema-fractal/ema-fractal-rules.js";
 
 /** 单个策略类型的卡尔曼预处理状态：开关 + 独立滤波器 + 平滑序列缓存。 */
 interface KalmanPreprocessState {
@@ -40,6 +41,8 @@ export class LiveStrategyEvaluator {
   public latestMacdKdj: MacdKdjSnapshot | null = null;
   /** 最近一次 OU 快照，供日志/页面展示 z 与半衰期判定。 */
   public latestOu: OuSnapshot | null = null;
+  /** 最近一次 EMA+分型快照（含多空入场信号），供日志/页面/AI 读取。 */
+  public latestEmaFractal: EmaFractalSnapshot | null = null;
   /**
    * 各策略类型的卡尔曼预处理状态（策略无关、按类型隔离）：
    * 同一时刻每个类型至多一个实例在运行，实例级开关下发到对应类型即可。
@@ -48,17 +51,42 @@ export class LiveStrategyEvaluator {
     "gushi-ma": { enabled: false, filter: new KalmanTrendFilter(), smoothed: [] },
     "macd-kdj-momentum": { enabled: false, filter: new KalmanTrendFilter(), smoothed: [] },
     "ou-mean-reversion": { enabled: false, filter: new KalmanTrendFilter(), smoothed: [] },
+    "ema-fractal": { enabled: false, filter: new KalmanTrendFilter(), smoothed: [] },
   };
 
-  public constructor(private readonly config: StrategyConfig) {
+  /** 葛氏实例级均线/阈值覆盖（进化晋升实例）；null=用全局默认配置，存量行为不变。 */
+  private gushiOverrides: Partial<StrategyConfig> | null = null;
+
+  public constructor(private config: StrategyConfig) {
     this.strategy = new StrategyEngine(config);
   }
 
-  /** 切换交易对/周期时重置增量状态与全部平滑缓存，避免旧行情污染新评估。 */
+  /** 当前生效的葛氏配置：全局配置叠加实例覆盖。 */
+  private effectiveConfig(): StrategyConfig {
+    return this.gushiOverrides ? createStrategyConfig({ ...this.config, ...this.gushiOverrides }) : this.config;
+  }
+
+  /**
+   * 下发葛氏实例的均线/阈值（快/中/慢线、量能倍数、G4/G5 乖离）；
+   * 传 null 清除覆盖回退全局默认。参数变化时重建葛氏增量引擎，
+   * 调用方随后必须重放历史 K 线重建状态（LiveTrader 已处理）。
+   * @returns 是否发生了变化（true 时调用方需要重放）。
+   */
+  public setGushiOverrides(overrides: Partial<StrategyConfig> | null): boolean {
+    const next = overrides ? { ...overrides } : null;
+    if (JSON.stringify(next) === JSON.stringify(this.gushiOverrides)) return false;
+    this.gushiOverrides = next;
+    this.strategy = new StrategyEngine(this.effectiveConfig());
+    return true;
+  }
+
+  /** 切换交易对/周期时重置增量状态与全部平滑缓存，避免旧行情污染新评估；葛氏实例覆盖保留。 */
   public reset(config: StrategyConfig): void {
-    this.strategy = new StrategyEngine(config);
+    this.config = config;
+    this.strategy = new StrategyEngine(this.effectiveConfig());
     this.latestMacdKdj = null;
     this.latestOu = null;
+    this.latestEmaFractal = null;
     for (const state of Object.values(this.kalman)) {
       state.filter.reset();
       state.smoothed = [];
@@ -77,7 +105,7 @@ export class LiveStrategyEvaluator {
     state.enabled = enabled;
     state.filter.reset();
     state.smoothed = [];
-    if (strategyId === "gushi-ma") this.strategy = new StrategyEngine(this.config);
+    if (strategyId === "gushi-ma") this.strategy = new StrategyEngine(this.effectiveConfig());
     return true;
   }
 
@@ -158,6 +186,40 @@ export class LiveStrategyEvaluator {
     const signalCandle = signal[signal.length - 1] ?? candle;
     if (strategyId === "gushi-ma") {
       return this.strategy.process(signalCandle);
+    }
+    if (strategyId === "ema-fractal") {
+      // EMA20/50/100+威廉分型：完美多头+突破上分型做多、完美空头+跌破下分型
+      // 做空（shortEntry），是否下单由实例方向决定；sell 恒为 null（出场只走
+      // 锁定止盈15%/止损10%盘中检查，不靠信号平仓）。
+      const snapshot = EmaFractalRules.evaluate(signal);
+      this.latestEmaFractal = snapshot;
+      if (!snapshot) return null;
+      const emaSignal = {
+        buy: snapshot.longEntry ? "EMA_FRACTAL_LONG" : null,
+        sell: null,
+        shortEntry: snapshot.shortSignal ? "EMA_FRACTAL_SHORT" : null,
+        ...(snapshot.longEntry ? { buyReason: snapshot.reason } : {}),
+        ...(snapshot.shortSignal ? { shortEntryReason: snapshot.reason } : {}),
+      } as unknown as DataStrategySignal;
+      return {
+        context: {
+          currentPrice: candle.close, prevClose: candle.close, prev2Close: candle.close,
+          prevOpen: candle.open, prevLow: candle.low, prevHigh: candle.high,
+          // context 字段复用：ma20/60/120 分别承载 EMA20/50/100（AI/页面读数）。
+          ma20: snapshot.ema20, ma60: snapshot.ema50, ma120: snapshot.ema100,
+          prevMA120: snapshot.ema100, ma120_6: snapshot.ema100, prevMA60: snapshot.ema50,
+          ma60_3: snapshot.ema50, ma60_4: snapshot.ema50, ma60_5: snapshot.ema50, ma60_6: snapshot.ema50,
+          prevBias60: 0, bias60: snapshot.ema50 > 0 ? candle.close / snapshot.ema50 - 1 : 0,
+          volumeConfirm: snapshot.alignment !== "tangled",
+          resistance: snapshot.latestUpFractal?.price ?? candle.high,
+          support: snapshot.latestDownFractal?.price ?? candle.low,
+        },
+        signal: emaSignal,
+        // trendFilter=任一方向完美排列且未越过 EMA100（缠绕为 false 不下单）。
+        trendFilter: (snapshot.alignment === "long" && candle.close >= snapshot.ema100)
+          || (snapshot.alignment === "short" && candle.close <= snapshot.ema100),
+        entrySignal: snapshot.longEntry || snapshot.shortSignal,
+      };
     }
     if (strategyId === "ou-mean-reversion") {
       const snapshot = OuMeanReversion.evaluate(signal, ouConfig);

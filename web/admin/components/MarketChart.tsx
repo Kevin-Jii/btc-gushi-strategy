@@ -19,6 +19,8 @@ import type {
 import type { DashboardState } from "../../../src/dashboard/dashboard-types.js";
 import { FormatService } from "../services/FormatService.js";
 import { IndicatorService } from "../services/IndicatorService.js";
+import { BACKTEST_MARKERS_EVENT, ChartTradeMarkers } from "../services/ChartTradeMarkers.js";
+import type { TradeMarkerPoint } from "../services/ChartTradeMarkers.js";
 import { ChartToolbar } from "./ChartToolbar.js";
 import type { IndicatorToggles } from "./ChartToolbar.js";
 import { ChartDrawingStore } from "./ChartDrawing.js";
@@ -33,7 +35,7 @@ interface MarketChartProps {
 interface ChartReadout {
   time: number; open: number; high: number; low: number; close: number; volume: number;
   ma20: number | null; ma60: number | null; ma120: number | null;
-  ema20: number | null; macd: number | null; kdjK: number | null; rsi: number | null;
+  ema20: number | null; ema50: number | null; ema100: number | null; macd: number | null; kdjK: number | null; rsi: number | null;
 }
 
 interface MarketChartState {
@@ -45,7 +47,7 @@ interface MarketChartState {
 }
 
 const MA_COLORS = { ma20: "#4d8dff", ma60: "#e0a458", ma120: "#b18ce0" } as const;
-const EMA_COLOR = "#0891b2"; // 青蓝，与涨绿拉开色相，避免和上涨混淆
+const EMA_COLORS = { ema20: "#0891b2", ema50: "#e0a458", ema100: "#b18ce0" } as const; // EMA20青蓝/50橙/100紫，与涨跌拉开色相
 const MACD_COLORS = { dif: "#4d8dff", dea: "#e0a458" } as const;
 const KDJ_COLORS = { k: "#4d8dff", d: "#e0a458", j: "#b18ce0" } as const;
 const RSI_COLOR = "#7c5cd6"; // 紫色，与涨跌红绿都不撞
@@ -72,7 +74,7 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
   private markers: ISeriesMarkersPluginApi<Time> | null = null;
   private volumeSeries: HistApi | null = null;
   private maSeries: Record<"ma20" | "ma60" | "ma120", LineApi | null> = { ma20: null, ma60: null, ma120: null };
-  private emaSeries: LineApi | null = null;
+  private emaSeries: Record<"ema20" | "ema50" | "ema100", LineApi | null> = { ema20: null, ema50: null, ema100: null };
   private macdSeries: { dif: LineApi | null; dea: LineApi | null; hist: HistApi | null } = { dif: null, dea: null, hist: null };
   private kdjSeries: Record<"k" | "d" | "j", LineApi | null> = { k: null, d: null, j: null };
   private rsiSeries: LineApi | null = null;
@@ -89,9 +91,9 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
   private candlesCache: DashboardState["market"]["recentCandles"] = [];
   private indicatorCache: {
     ma20: Array<number | null>; ma60: Array<number | null>; ma120: Array<number | null>;
-    ema20: Array<number | null>; macdDif: Array<number | null>;
+    ema20: Array<number | null>; ema50: Array<number | null>; ema100: Array<number | null>; macdDif: Array<number | null>;
     kdjK: Array<number | null>; rsi: Array<number | null>;
-  } = { ma20: [], ma60: [], ma120: [], ema20: [], macdDif: [], kdjK: [], rsi: [] };
+  } = { ma20: [], ma60: [], ma120: [], ema20: [], ema50: [], ema100: [], macdDif: [], kdjK: [], rsi: [] };
   private hovering = false;
   private readoutRaf = 0;
   private pendingReadout: ChartReadout | null = null;
@@ -113,7 +115,7 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
   };
 
   private static loadToggles(): IndicatorToggles {
-    const fallback: IndicatorToggles = { ma: true, ema: false, macd: false, kdj: false, rsi: false, vol: true };
+    const fallback: IndicatorToggles = { ma: true, ema: false, fractal: false, macd: false, kdj: false, rsi: false, vol: true, trades: true, signals: false };
     try {
       const raw = localStorage.getItem(TOGGLE_STORAGE_KEY);
       if (!raw) return fallback;
@@ -129,7 +131,13 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
     }
   }
 
+  /** 回测标记变更（弹窗标记/图例清除）后强制重绘标记，不等下一次状态推送。 */
+  private handleBacktestMarkersChanged = (): void => {
+    try { this.updateData(true); } catch (err) { console.error("[MarketChart] 回测标记重绘失败", err); }
+  };
+
   public componentDidMount(): void {
+    window.addEventListener(BACKTEST_MARKERS_EVENT, this.handleBacktestMarkersChanged);
     const container = this.containerRef.current;
     if (!container) return;
     const dark = this.props.theme === "dark";
@@ -248,6 +256,7 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
   }
 
   public componentWillUnmount(): void {
+    window.removeEventListener(BACKTEST_MARKERS_EVENT, this.handleBacktestMarkersChanged);
     document.removeEventListener("keydown", this.handleKeyDown);
     document.removeEventListener("fullscreenchange", this.handleFullscreenChange);
     if (this.readoutRaf) cancelAnimationFrame(this.readoutRaf);
@@ -296,8 +305,10 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
       if (t.ma && !this.maSeries[key]) this.maSeries[key] = line(MA_COLORS[key]);
       else if (!t.ma) this.maSeries[key] = drop(this.maSeries[key]);
     });
-    if (t.ema && !this.emaSeries) this.emaSeries = line(EMA_COLOR);
-    else if (!t.ema) this.emaSeries = drop(this.emaSeries);
+    (Object.keys(EMA_COLORS) as Array<keyof typeof EMA_COLORS>).forEach((key) => {
+      if (t.ema && !this.emaSeries[key]) this.emaSeries[key] = line(EMA_COLORS[key]);
+      else if (!t.ema) this.emaSeries[key] = drop(this.emaSeries[key]);
+    });
     if (t.macd && !this.macdSeries.dif) {
       ensurePane(2);
       this.macdSeries.hist = this.chart.addSeries(HistogramSeries, {
@@ -359,6 +370,8 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
       ma60: IndicatorService.sma(closes, 60),
       ma120: IndicatorService.sma(closes, 120),
       ema20: IndicatorService.ema(closes, 20),
+      ema50: IndicatorService.ema(closes, 50),
+      ema100: IndicatorService.ema(closes, 100),
       macdDif: macd.dif,
       kdjK: kdj.k,
       rsi,
@@ -378,7 +391,9 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
     this.maSeries.ma20?.setData(lineData(this.indicatorCache.ma20));
     this.maSeries.ma60?.setData(lineData(this.indicatorCache.ma60));
     this.maSeries.ma120?.setData(lineData(this.indicatorCache.ma120));
-    this.emaSeries?.setData(lineData(this.indicatorCache.ema20));
+    this.emaSeries.ema20?.setData(lineData(this.indicatorCache.ema20));
+    this.emaSeries.ema50?.setData(lineData(this.indicatorCache.ema50));
+    this.emaSeries.ema100?.setData(lineData(this.indicatorCache.ema100));
     this.macdSeries.dif?.setData(lineData(macd.dif));
     this.macdSeries.dea?.setData(lineData(macd.dea));
     this.macdSeries.hist?.setData(macd.hist.flatMap((v, i) => (v === null || !Number.isFinite(v) ? [] : [{
@@ -418,15 +433,17 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
     const s = this.props.state;
     return [
       candles.length, candles[0]!.timestamp, last.timestamp, last.open, last.high, last.low,
-      last.close, last.volume, hash, s.strategy.support, s.strategy.resistance, s.orders.length,
-      s.orders[0]?.id ?? 0,
+      last.close, last.volume, hash, s.strategy.support, s.strategy.resistance,
+      s.symbol, s.interval, s.strategy.buy, s.strategy.sell,
+      s.orders.map((o) => `${o.id}:${o.timestamp}`).join(","),
     ].join("|");
   }
 
   /** 支撑/阻力/订单标记的组合键：这些变了要全量重绘价格线与标记，不走 tick 快路径。 */
   private metaKey(): string {
     const s = this.props.state;
-    return [s.strategy.support, s.strategy.resistance, s.orders.length, s.orders[0]?.id ?? 0].join("|");
+    return [s.strategy.support, s.strategy.resistance, s.symbol, s.interval, s.strategy.buy, s.strategy.sell,
+      s.orders.map((o) => `${o.id}:${o.timestamp}`).join(",")].join("|");
   }
 
   /**
@@ -459,6 +476,8 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
       ma60: IndicatorService.sma(closes, 60),
       ma120: IndicatorService.sma(closes, 120),
       ema20: IndicatorService.ema(closes, 20),
+      ema50: IndicatorService.ema(closes, 50),
+      ema100: IndicatorService.ema(closes, 100),
       macdDif: macd.dif,
       kdjK: kdj.k,
       rsi,
@@ -478,7 +497,9 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
     updLine(this.maSeries.ma20, this.indicatorCache.ma20);
     updLine(this.maSeries.ma60, this.indicatorCache.ma60);
     updLine(this.maSeries.ma120, this.indicatorCache.ma120);
-    updLine(this.emaSeries, this.indicatorCache.ema20);
+    updLine(this.emaSeries.ema20, this.indicatorCache.ema20);
+    updLine(this.emaSeries.ema50, this.indicatorCache.ema50);
+    updLine(this.emaSeries.ema100, this.indicatorCache.ema100);
     updLine(this.macdSeries.dif, macd.dif);
     updLine(this.macdSeries.dea, macd.dea);
     const hist = macd.hist[tail];
@@ -537,30 +558,42 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
     }
   }
 
-  /** 策略订单标记：只用状态里真实订单（当前币种、落在 K 线范围内），无数据不打标。 */
+  /**
+   * 买卖点标记：真实成交（绿▲买入/红▼卖出，文案开多/平多/开空/平空+成交价）、
+   * 回测模拟点（菱形，前缀「回测」）、当前策略信号（圆点，开关控制）、威廉分型。
+   * 时间对齐与分类走 ChartTradeMarkers；当前 K 线内成交对齐最后一根，不再被过滤。
+   */
   private updateMarkers(candles: DashboardState["market"]["recentCandles"]): void {
     if (!this.markers) return;
-    const first = candles[0]!.timestamp;
-    const last = candles[candles.length - 1]!.timestamp;
     const symbol = this.props.state.symbol;
+    const interval = this.props.state.interval;
     const markers: SeriesMarker<UTCTimestamp>[] = [];
-    for (const order of this.props.state.orders) {
-      const orderSymbol = (order as { symbol?: string }).symbol;
-      if (orderSymbol && orderSymbol !== symbol) continue;
-      if (!Number.isFinite(order.timestamp) || order.timestamp < first || order.timestamp > last + 1) continue;
-      // 对齐到不晚于订单时间的那根 K 线，标记落在真实蜡烛上。
-      let candleTime = first;
-      for (const c of candles) {
-        if (c.timestamp <= order.timestamp) candleTime = c.timestamp; else break;
-      }
-      const buy = order.side === "BUY";
+    const push = (point: TradeMarkerPoint): void => {
+      const buy = point.side === "BUY";
+      const isSignal = point.source === "signal";
+      const isBacktest = point.source === "backtest";
       markers.push({
-        time: Math.floor(candleTime / 1000) as UTCTimestamp,
+        time: Math.floor(point.candleTimestamp / 1000) as UTCTimestamp,
         position: buy ? "belowBar" : "aboveBar",
-        shape: buy ? "arrowUp" : "arrowDown",
-        color: buy ? UP_DOWN[this.props.theme].up : UP_DOWN[this.props.theme].down,
-        text: buy ? "买入" : "卖出",
+        shape: isSignal ? "circle" : isBacktest ? "square" : buy ? "arrowUp" : "arrowDown",
+        color: isSignal ? "#e0a458" : buy ? UP_DOWN[this.props.theme].up : UP_DOWN[this.props.theme].down,
+        // 成交点放大一档并带价格，一眼能定位买卖位置；信号/回测点小一档不遮挡 K 线。
+        size: point.source === "live" ? 2 : 1.2,
+        text: `${point.label} ${FormatService.price(point.price)}`,
       });
+    };
+    if (this.state.toggles.trades) {
+      ChartTradeMarkers.livePoints(this.props.state.orders, candles, symbol).forEach(push);
+      ChartTradeMarkers.backtestPoints(ChartTradeMarkers.loadBacktest(), candles, symbol, interval).forEach(push);
+    }
+    if (this.state.toggles.signals) {
+      ChartTradeMarkers.signalPoints(this.props.state, candles).forEach(push);
+    }
+    // 威廉分型标记（开关控制）：上分型在上方、下分型在下方，只画已确认分型。
+    if (this.state.toggles.fractal) {
+      const fractals = IndicatorService.fractals(candles);
+      for (const i of fractals.up) markers.push({ time: Math.floor(candles[i]!.timestamp / 1000) as UTCTimestamp, position: "aboveBar", shape: "arrowDown", color: "#e0a458", text: "上分型" });
+      for (const i of fractals.down) markers.push({ time: Math.floor(candles[i]!.timestamp / 1000) as UTCTimestamp, position: "belowBar", shape: "arrowUp", color: "#0891b2", text: "下分型" });
     }
     markers.sort((a, b) => Number(a.time) - Number(b.time));
     this.markers.setMarkers(markers);
@@ -602,7 +635,7 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
       time: candle.timestamp, open: candle.open, high: candle.high, low: candle.low,
       close: candle.close, volume: candle.volume,
       ma20: ic.ma20[index] ?? null, ma60: ic.ma60[index] ?? null, ma120: ic.ma120[index] ?? null,
-      ema20: ic.ema20[index] ?? null, macd: ic.macdDif[index] ?? null,
+      ema20: ic.ema20[index] ?? null, ema50: ic.ema50[index] ?? null, ema100: ic.ema100[index] ?? null, macd: ic.macdDif[index] ?? null,
       kdjK: ic.kdjK[index] ?? null, rsi: ic.rsi[index] ?? null,
     };
   }
@@ -763,6 +796,18 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
     return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  /** 图例计数：当前币种+周期范围内画了几个成交点；为 0 时说明是无订单还是不在范围内。 */
+  private markerLegendText(): string {
+    const candles = this.props.state.market.recentCandles;
+    const orders = this.props.state.orders.filter((o) => !o.symbol || o.symbol === this.props.state.symbol);
+    const live = ChartTradeMarkers.livePoints(orders, candles, this.props.state.symbol).length;
+    const backtest = ChartTradeMarkers.backtestPoints(
+      ChartTradeMarkers.loadBacktest(), candles, this.props.state.symbol, this.props.state.interval).length;
+    if (live === 0 && orders.length === 0) return "暂无成交记录，有真实成交后自动显示";
+    if (live === 0) return `当前 K 线范围内暂无成交点（该币种订单 ${orders.length} 笔，切换周期/币种后按范围过滤）`;
+    return `当前范围成交点 ${live} 个${backtest > 0 ? ` · 回测点 ${backtest} 个` : ""}`;
+  }
+
   public render(): ReactElement {
     const empty = this.props.state.market.recentCandles.length === 0;
     const readout = this.state.readout;
@@ -794,7 +839,9 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
               {t.ma && <span style={{ color: MA_COLORS.ma20 }}>MA20 {FormatService.price(readout.ma20)}</span>}
               {t.ma && <span style={{ color: MA_COLORS.ma60 }}>MA60 {FormatService.price(readout.ma60)}</span>}
               {t.ma && <span style={{ color: MA_COLORS.ma120 }}>MA120 {FormatService.price(readout.ma120)}</span>}
-              {t.ema && <span style={{ color: EMA_COLOR }}>EMA20 {FormatService.price(readout.ema20)}</span>}
+              {t.ema && <span style={{ color: EMA_COLORS.ema20 }}>EMA20 {FormatService.price(readout.ema20)}</span>}
+              {t.ema && <span style={{ color: EMA_COLORS.ema50 }}>EMA50 {FormatService.price(readout.ema50)}</span>}
+              {t.ema && <span style={{ color: EMA_COLORS.ema100 }}>EMA100 {FormatService.price(readout.ema100)}</span>}
               {t.macd && <span style={{ color: MACD_COLORS.dif }}>MACD {readout.macd === null ? "--" : readout.macd.toFixed(2)}</span>}
               {t.kdj && <span style={{ color: KDJ_COLORS.k }}>KDJ-K {readout.kdjK === null ? "--" : readout.kdjK.toFixed(1)}</span>}
               {t.rsi && <span style={{ color: RSI_COLOR }}>RSI {readout.rsi === null ? "--" : readout.rsi.toFixed(1)}</span>}
@@ -803,6 +850,20 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
             <span className="muted">暂无 K 线数据</span>
           )}
         </div>
+        {t.trades && (
+          <div className="chart-marker-legend">
+            <span className="up">▲ 买入成交（开多/平空）</span>
+            <span className="down">▼ 卖出成交（平多/开空）</span>
+            <span className="muted">■ 回测模拟点</span>
+            {t.signals && <span style={{ color: "#e0a458" }}>● 策略信号（不等于下单）</span>}
+            <span className="muted">{this.markerLegendText()}</span>
+            {ChartTradeMarkers.loadBacktest() && (
+              <button type="button" className="chart-marker-clear" onClick={() => ChartTradeMarkers.clearBacktest()}>
+                清除回测标记
+              </button>
+            )}
+          </div>
+        )}
         {/* 内层画布舞台用独立类名，不与总览外层 chart-stage-wrap 共用，
             避免两层 flex 互相撑宽把 canvas 推出卡片截断轴标签 */}
         <div className="chart-canvas-stage">

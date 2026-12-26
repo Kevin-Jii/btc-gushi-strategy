@@ -1,8 +1,8 @@
 /**
  * TradePanel —— 手动交易面板（OKX 专业终端式右侧下单栏 + 毛玻璃）。
  * 职责：收集策略、周期、杠杆、保证金与张数，
- * 先走 /api/trade-review 做 AI 仓位审核，审核通过后才允许 /api/trade 开多；
- * 平仓单独走卖出流程。开多与平仓都必须二次确认（真实资金防误触）。
+ * 先走 /api/trade-review 做 AI 仓位审核，审核通过后才允许 /api/trade 开多/开空；
+ * 平仓按持仓方向平多/平空。开仓与平仓都必须二次确认（真实资金防误触）。
  * 布局：由 OverviewPage 放在图表右侧；默认收起为窄条不遮挡图表，
  * 展开时占固定宽度、图表让位（不做浮层覆盖）。收起/展开只切渲染形态，
  * 组件不卸载，已填参数保留，但审核结论在参数变更时照常作废。
@@ -13,7 +13,7 @@
  * - AI 审核改动了推荐参数时，必须让用户确认新参数后重新审核，不能直接下单；
  * - 任何参数变更都作废已通过的审核，防止「审 A 单、下 B 单」；
  * - 开多、平仓下单前都弹二次确认，确认文案带标的/保证金/杠杆；
- * - 本面板只支持市价开多与平仓卖出，不提供开空/限价（后端无此契约，不臆造）。
+ * - 本面板支持市价开多/开空与平仓，不提供限价；开空方向进 AI 审核指纹。
  */
 import { Component } from "react";
 import type { ReactElement } from "react";
@@ -30,6 +30,8 @@ interface TradePanelProps {
 }
 
 interface TradePanelState {
+  /** 开仓方向：long=开多，short=开空；切换作废已通过审核。 */
+  direction: "long" | "short";
   strategyId: string;
   interval: string;
   leverage: string;
@@ -51,6 +53,7 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
   public constructor(props: TradePanelProps) {
     super(props);
     this.state = {
+      direction: "long",
       strategyId: props.state.strategies[0]?.id ?? "gushi-ma",
       // 图表在 1m 等小周期时，手动交易默认回落 1d，避免下拉框无匹配值。
       interval: INTERVALS.includes(props.state.interval) ? props.state.interval : "1d",
@@ -65,8 +68,9 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
 
   /** 组装下单/审核共用参数；张数为空时不传，交给后端按保证金×杠杆换算。 */
   private payload(): TradePayload {
-    const { strategyId, interval, leverage, marginAmount, contracts } = this.state;
+    const { direction, strategyId, interval, leverage, marginAmount, contracts } = this.state;
     return {
+      direction,
       strategyId,
       interval,
       leverage: Number(leverage),
@@ -138,18 +142,19 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
     }
   };
 
-  /** 确认开多：仅审核通过后可点；二次确认带关键参数，成功后清空审核状态，结果等 WS 推送确认。 */
+  /** 确认开多/开空：仅审核通过后可点；二次确认带方向与关键参数，结果等 WS 推送确认。 */
   private buy = async (): Promise<void> => {
     const { state } = this.props;
     const s = this.state;
+    const isShort = s.direction === "short";
     const notional = Number(s.marginAmount) * Number(s.leverage);
     const confirmed = window.confirm(
-      `确认市价开多？（实盘，真实资金）\n标的 ${state.symbol} · 周期 ${s.interval} · 杠杆 ${s.leverage}x\n保证金 ${s.marginAmount} ${state.account.quoteAsset} · 名义价值约 ${notional.toFixed(2)} ${state.account.quoteAsset}${s.contracts ? ` · 张数 ${s.contracts}` : ""}`,
+      `确认市价${isShort ? "开空（做空，价格上涨亏损）" : "开多"}？（实盘，真实资金）\n标的 ${state.symbol} · 周期 ${s.interval} · 杠杆 ${s.leverage}x\n保证金 ${s.marginAmount} ${state.account.quoteAsset} · 名义价值约 ${notional.toFixed(2)} ${state.account.quoteAsset}${s.contracts ? ` · 张数 ${s.contracts}` : ""}`,
     );
     if (!confirmed) return;
     this.setState({ submitting: true });
     try {
-      await this.props.api.trade({ side: "BUY", ...this.payload() });
+      await this.props.api.trade({ side: isShort ? "SHORT" : "BUY", ...this.payload() });
       this.setState({ reviewed: false, reviewText: "下单请求已提交，等待交易所确认（见持仓与活动）" });
     } catch (error) {
       window.alert(error instanceof Error ? error.message : "下单失败");
@@ -158,15 +163,16 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
     }
   };
 
-  /** 平仓卖出：二次确认防误触；不走 AI 审核，退出永远优先。 */
+  /** 平仓（平多/平空按持仓方向）：二次确认防误触；不走 AI 审核，退出永远优先。 */
   private sell = async (): Promise<void> => {
-    if (!window.confirm(`确认平仓卖出当前持仓？（实盘，真实资金）\n标的 ${this.props.state.symbol}`)) return;
+    const positionSide = this.props.state.position?.side ?? this.props.state.exchangePositions[0]?.side;
+    if (!window.confirm(`确认${positionSide === "short" ? "平空" : "平仓"}当前持仓？（实盘，真实资金）\n标的 ${this.props.state.symbol}`)) return;
     this.setState({ submitting: true });
     try {
       await this.props.api.trade({ side: "SELL", ...this.payload() });
       this.setState({ reviewed: false, reviewText: "平仓请求已提交，等待交易所确认（见持仓与活动）" });
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : "卖出失败");
+      window.alert(error instanceof Error ? error.message : "平仓失败");
     } finally {
       this.setState({ submitting: false });
     }
@@ -214,6 +220,13 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
 
         <div className="trade-form">
           <div className="field">
+            <label>开仓方向</label>
+            <div className="segmented" role="group" aria-label="开仓方向">
+              <button type="button" className={s.direction === "long" ? "active" : ""} onClick={() => this.updateField("direction", "long")}>开多</button>
+              <button type="button" className={s.direction === "short" ? "active" : ""} onClick={() => this.updateField("direction", "short")}>开空</button>
+            </div>
+          </div>
+          <div className="field">
             <label>策略</label>
             <select className="input" value={s.strategyId} onChange={(e) => this.updateField("strategyId", e.target.value)}>
               {state.strategies.length === 0 && <option value={s.strategyId}>{s.strategyId}</option>}
@@ -258,16 +271,16 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
           </div>
           {/* 审核状态条：未审核/已通过/参数无效一眼可见，颜色只表语义 */}
           <div className={`trade-review-strip${s.reviewed ? " is-approved" : ""}${invalid ? " is-invalid" : ""}`} role="status">
-            {invalid ?? (s.reviewText || (s.reviewed ? "AI 审核已通过，可确认开多" : "开多前须先通过 AI 仓位审核；改参数后须重新审核"))}
+            {invalid ?? (s.reviewText || (s.reviewed ? `AI 审核已通过，可确认${s.direction === "short" ? "开空" : "开多"}` : "开仓前须先通过 AI 仓位审核；改方向/参数后须重新审核"))}
           </div>
           <button type="button" className="btn trade-action" disabled={s.submitting || Boolean(invalid)} onClick={() => void this.review()}>
             {s.submitting ? "处理中…" : "AI 仓位审核"}
           </button>
-          <button type="button" className="btn success trade-action" disabled={s.submitting || !s.reviewed || Boolean(invalid)} onClick={() => void this.buy()}>
-            确认开多（真实资金）
+          <button type="button" className={`btn ${s.direction === "short" ? "danger" : "success"} trade-action`} disabled={s.submitting || !s.reviewed || Boolean(invalid)} onClick={() => void this.buy()}>
+            确认{s.direction === "short" ? "开空" : "开多"}（真实资金）
           </button>
           <button type="button" className="btn danger trade-action trade-action-outline" disabled={s.submitting} onClick={() => void this.sell()}>
-            平仓卖出
+            平仓（平多/平空）
           </button>
           <div className="small muted trade-footnote">
             市价下单，下单即真实成交；结果以持仓与活动推送为准，本面板不乐观更新。

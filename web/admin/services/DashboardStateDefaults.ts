@@ -47,6 +47,12 @@ export class DashboardStateDefaults {
       varEnabled: false,
       varLimitPct: 10,
       varLookbackBars: 250,
+      sigmoidEnabled: false,
+      sigmoidBeta: 2,
+      sigmoidGamma: 1,
+      sigmoidMinRebalancePct: 5,
+      aiMathAutoAnalysisEnabled: false,
+      aiMathAutoAnalysisIntervalMinutes: 60,
       updatedAt: 0,
       ...definedOnly(partial),
     };
@@ -57,6 +63,12 @@ export class DashboardStateDefaults {
     merged.garchLookbackBars = finiteOr(merged.garchLookbackBars, 250);
     merged.varLimitPct = finiteOr(merged.varLimitPct, 10);
     merged.varLookbackBars = finiteOr(merged.varLookbackBars, 250);
+    merged.sigmoidEnabled = merged.sigmoidEnabled === true;
+    merged.sigmoidBeta = finiteOr(merged.sigmoidBeta, 2);
+    merged.sigmoidGamma = finiteOr(merged.sigmoidGamma, 1);
+    merged.sigmoidMinRebalancePct = finiteOr(merged.sigmoidMinRebalancePct, 5);
+    merged.aiMathAutoAnalysisIntervalMinutes = finiteOr(merged.aiMathAutoAnalysisIntervalMinutes, 60);
+    merged.aiMathAutoAnalysisEnabled = merged.aiMathAutoAnalysisEnabled === true;
     merged.updatedAt = finiteOr(merged.updatedAt, 0);
     return merged;
   }
@@ -85,6 +97,27 @@ export class DashboardStateDefaults {
         sell: null,
         reason: "数据未到达，暂无 OU 读数",
       },
+      emaFractal: {
+        ema20: null, ema50: null, ema100: null, alignment: null,
+        latestUpFractalPrice: null, latestDownFractalPrice: null,
+        longEntry: null, shortSignal: null,
+        reason: "数据未到达，暂无 EMA+分型读数",
+        note: "引擎只做多，做空信号仅展示；止盈+15%/止损-10%锁定",
+      },
+      markov: {
+        interval, symbol: "",
+        sufficient: false, bars: 0, returns: 0, sigmaPct: null, thresholdsPct: [],
+        stateLabels: ["大跌", "小跌", "横盘", "小涨", "大涨"],
+        stateMeanReturnPct: [], stateCounts: [], countMatrix: [], transitionMatrix: [],
+        stationary: [], currentState: null, currentStateLabel: null, currentReturnPct: null,
+        nextProbabilities: [], horizons: [], note: "数据未到达，暂无马尔可夫矩阵",
+        positionAnalysis: null, positionSummary: null,
+      },
+      sigmoid: {
+        bullishScore: null, trendBias: null, momentum: null, structure: null,
+        signal: null, targetWeightPct: null, currentWeightPct: null,
+        inventoryBias: null, note: "数据未到达，暂无 Sigmoid 天平读数",
+      },
       kelly: [],
     };
     if (!partial || typeof partial !== "object") return base;
@@ -105,6 +138,24 @@ export class DashboardStateDefaults {
       const numericKeys = ["samples", "exceedances", "thresholdPct", "shapeXi", "var99Pct", "var999Pct", "cvar999Pct", "maxObservedLossPct"] as const;
       merged.evt = numericKeys.every((key) => typeof evt[key] === "number" && Number.isFinite(evt[key])) ? (evt as NonNullable<MathRisk["evt"]>) : null;
     }
+    // 马尔可夫矩阵归一化：结构不完整（旧后端/脏数据）整体降为样本不足占位，不崩页。
+    const markov = partial.markov;
+    const matrixOk = (value: unknown): value is number[][] => Array.isArray(value)
+      && value.every((row) => Array.isArray(row) && row.every((cell) => typeof cell === "number" && Number.isFinite(cell)));
+    const vectorOk = (value: unknown): value is number[] => Array.isArray(value)
+      && value.every((cell) => typeof cell === "number" && Number.isFinite(cell));
+    merged.markov = markov && typeof markov === "object" && markov.sufficient === true
+      && matrixOk(markov.transitionMatrix) && vectorOk(markov.stationary)
+      && Array.isArray(markov.stateLabels) && Array.isArray(markov.horizons)
+      ? {
+          ...base.markov,
+          ...definedOnly(markov),
+          positionAnalysis: markov.positionAnalysis && typeof markov.positionAnalysis === "object" ? markov.positionAnalysis : null,
+          positionSummary: markov.positionSummary && typeof markov.positionSummary === "object" ? markov.positionSummary : null,
+        }
+      : { ...base.markov, interval: typeof markov?.interval === "string" && markov.interval ? markov.interval : interval, symbol: typeof markov?.symbol === "string" ? markov.symbol : "", note: typeof markov?.note === "string" && markov.note ? markov.note : base.markov.note };
+    merged.sigmoid = { ...base.sigmoid, ...definedOnly(partial.sigmoid) };
+    merged.sigmoid.note = typeof merged.sigmoid.note === "string" && merged.sigmoid.note ? merged.sigmoid.note : base.sigmoid.note;
     merged.kelly = Array.isArray(partial.kelly)
       ? partial.kelly.filter((item) => item && typeof item === "object").map((item) => ({
           strategyId: typeof item.strategyId === "string" ? item.strategyId : "unknown",
@@ -153,6 +204,11 @@ export class DashboardStateDefaults {
       orders: Array.isArray(raw.orders) ? raw.orders : [],
       executions: Array.isArray(raw.executions) ? raw.executions : [],
       exchangePositions: Array.isArray(raw.exchangePositions) ? raw.exchangePositions : [],
+      ai: {
+        ...(raw.ai ?? { enabled: false, decisionMode: "advisory" as const, model: "", latest: null, history: [], outcomeReviews: [] }),
+        mathAnalysis: raw.ai?.mathAnalysis ?? null,
+        mathAnalysisHistory: Array.isArray(raw.ai?.mathAnalysisHistory) ? raw.ai.mathAnalysisHistory : [],
+      },
       settings: DashboardStateDefaults.settings(raw.settings),
       settingsRuntime: DashboardStateDefaults.settingsRuntime(raw.settingsRuntime, interval),
     };

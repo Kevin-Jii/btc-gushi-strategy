@@ -268,6 +268,10 @@ tr:last-child td { border-bottom: none; }
 .chart-box > div { max-width: 100%; } /* lightweight-charts 内层容器不超舞台 */
 .chart-readout { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); padding: 2px 0 0; }
 .chart-readout b { font-weight: 600; color: var(--text); }
+/* 买卖点图例：与读数条同字号，说明箭头/方块/圆点含义与当前范围点数 */
+.chart-marker-legend { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--text-2); padding: 2px 0 0; }
+.chart-marker-clear { border: 1px solid var(--border); border-style: solid; border-radius: 4px; background: transparent; color: var(--text-2); font-size: 12px; padding: 1px 8px; cursor: pointer; }
+.chart-marker-clear:hover { color: var(--text); }
 /* 图表全宽（手动交易面板暂不展示，待下单模块重新设计后再排右列）。
    类名 chart-stage-wrap 避开 UnoCSS 旧 shortcut chart-stage：同名会被注入
    深色底 bg-surface、pr-12 右内边距与 min-height，右侧/底部露黑块且
@@ -704,3 +708,38 @@ tr:last-child td { border-bottom: none; }
   .trade-panel { width: 272px; }
   .trade-panel.is-collapsed { width: 36px; }
 }
+
+/* 马尔可夫概率矩阵页（math-models/MarkovPage）：热力矩阵 + 稳态条形 + 持仓卡。
+   专业终端口径：高密度、1px 分隔、数字等宽右对齐、颜色只表语义
+   （跌红/涨绿/横盘灰，热力深浅=概率）；卡片沿用 mm-card 毛玻璃层。 */
+.mk-page { padding-top: 0; }
+.mk-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 6px; min-width: 0; }
+@media (max-width: 1100px) { .mk-grid { grid-template-columns: minmax(0, 1fr); } }
+.mk-matrix { border-collapse: separate; border-spacing: 2px; width: 100%; }
+.mk-matrix th, .mk-matrix td { padding: 7px 8px; font-size: 13px; white-space: nowrap; }
+.mk-matrix thead th { color: var(--text-3); font-weight: 500; text-align: right; }
+.mk-matrix tbody th { text-align: left; font-weight: 600; }
+.mk-matrix .mk-corner { text-align: left; }
+.mk-cell { border-radius: 4px; font-variant-numeric: tabular-nums; }
+.mk-current-row th, .mk-current-row td { outline: 1px solid var(--accent); outline-offset: -1px; }
+.mk-bars { display: grid; gap: 6px; padding: 2px 0 4px; }
+.mk-bar-row { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.mk-bar-label { flex: none; width: 36px; font-weight: 600; }
+.mk-bar-track { flex: 1; height: 12px; border-radius: 3px; background: var(--panel-2); overflow: hidden; min-width: 0; }
+.mk-bar-fill { display: block; height: 100%; border-radius: 3px; transition: width .2s; }
+.mk-bar-value { flex: none; width: 52px; text-align: right; font-variant-numeric: tabular-nums; }
+.mk-bar-mean { flex: none; width: 92px; text-align: right; color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.mk-subhead { margin-top: 10px; }
+.mk-next { display: flex; flex-wrap: wrap; gap: 6px; }
+.mk-chip { padding: 5px 10px; border-radius: 4px; font-size: 13px; font-variant-numeric: tabular-nums; border: 1px solid var(--border); }
+
+/* 概率矩阵周期切换工具条：分段按钮选矩阵周期（不切换图表周期），局部 loading/错误提示。 */
+.mk-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.mk-toolbar-label { font-size: 13px; font-weight: 600; color: var(--text-2); }
+.mk-follow {
+  border: 1px solid var(--border); border-style: solid; border-radius: 6px;
+  background: transparent; color: var(--text-2); padding: 6px 12px; font-size: 13px; cursor: pointer;
+}
+.mk-follow:disabled { opacity: .5; cursor: default; }
+.mk-loading { font-size: 12px; color: var(--text-3); }
+.mk-error { font-size: 13px; color: var(--down); margin: 0 0 8px; }

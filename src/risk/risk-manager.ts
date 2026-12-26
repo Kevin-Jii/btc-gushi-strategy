@@ -70,6 +70,23 @@ public static evaluateRiskExit(
   position: Position,
   config: StrategyConfig,
 ): RiskExit | null {
+  if (position.side === "short") {
+    // 空头镜像：固定止损在入场上方，移动止损跟随有利极值（最低价）上移；
+    // 有效止损取两者较低者（价格上涨时先碰到的那个）。
+    const fixedStop = position.entryPrice * (1 + config.stopLossPct);
+    const troughPrice = position.peakPrice;
+    const trailingStop = troughPrice * (1 + config.trailingStopPct);
+    const trailingActivated = troughPrice <= position.entryPrice * (1 - config.trailingActivationProfit);
+    const useTrailing = trailingActivated && trailingStop < fixedStop;
+    const effectiveStop = useTrailing ? trailingStop : fixedStop;
+    if (candle.high >= effectiveStop) {
+      return {
+        price: candle.open > effectiveStop ? candle.open : effectiveStop,
+        reason: useTrailing ? "trailing-stop" : "fixed-stop",
+      };
+    }
+    return null;
+  }
   const fixedStop = position.entryPrice * (1 - config.stopLossPct);
   // 峰值只用本根 K 线之前的数据：OHLC 无法知道高低点先后，不能假设先到最高再触发止损。
   const peakPrice = position.peakPrice;

@@ -3,13 +3,16 @@
  *
  * 设计口径（页面文案与执行链路必须一致）：
  * - masterTradingEnabled 是全局总开关（熔断）：关闭后手动与策略的新订单都拦截；
- *   但止损平仓默认仍放行，只有 blockStopLossSell 打开才连止损一起拦。
+ *   但止损平仓（平多/平空）默认仍放行，只有 blockStopLossSell 打开才连止损一起拦。
  * - autoTradingEnabled 是自动交易总开关：关闭后策略不入场、不按信号卖出；
  *   止损仍按 blockStopLossSell 单独判断，手动交易不受它影响。
  * - 其余方向/仓位/风险开关只约束策略自动下单，不约束手动交易。
  * - 金额上限为 0 表示不限制；单笔上限按保证金计，持仓上限按名义价值计。
  * - 数学风控（GARCH/Kelly/VaR）默认关闭，只管策略入场定仓/预检，
  *   不拦止损与手动交易；计算口径在 src/math-models/。
+ * - Sigmoid 动态天平默认关闭：独立仓位层（不产生信号），开=入场权重由
+ *   天平目标决定（封顶实例仓位）再经 GARCH/Kelly/VaR，持仓中按楔形
+ *   粉尘阈值调仓；不拦止损与手动交易，口径见 math-models/sigmoid-balance.ts。
  */
 
 /** 策略方向控制：both=买卖都允许，buyOnly=只买不卖，sellOnly=只卖不买。 */
@@ -20,13 +23,17 @@ export interface GlobalTradingSettings {
   masterTradingEnabled: boolean;
   /** 自动交易总开关：关=策略不入场、不信号卖出，实例启用状态保留。 */
   autoTradingEnabled: boolean;
-  /** 策略方向：只买不卖 / 只卖不买 / 双向。止损不受方向控制。 */
+  /**
+   * 策略方向（订单方向口径，存量值不变）：buyOnly=只买不卖（可开多/平空，
+   * 不可开空/信号平多），sellOnly=只卖不买（可开空/平多，不可开多/信号平空），
+   * both=双向。止损平仓不受方向控制。实例方向另行决定策略是否产生做空入场。
+   */
   directionMode: StrategyDirectionMode;
   /** 禁止策略新开仓：只允许已有仓位按信号/止损退出。 */
   blockNewPositions: boolean;
-  /** 禁止策略卖出已有仓位：信号卖出拦截，止损卖出不受此开关影响。 */
+  /** 禁止策略平仓已有仓位（键名沿用）：信号平多/平空都拦截，止损平仓不受影响。 */
   blockStrategySellExisting: boolean;
-  /** 禁止止损卖出（危险）：固定/移动止损触发也不平仓，默认关闭。 */
+  /** 禁止止损平仓（危险，键名沿用）：止损触发也不平多/平空，默认关闭。 */
   blockStopLossSell: boolean;
   /** 策略单笔最大保证金（USDT），0=不限制；超出时按上限缩量入场。 */
   maxSingleMarginUsdt: number;
@@ -48,9 +55,21 @@ export interface GlobalTradingSettings {
   varLimitPct: number;
   /** VaR 历史模拟回看根数。 */
   varLookbackBars: number;
+  /** Sigmoid 动态天平开关：开=天平定入场目标权重+持仓调仓，默认关。 */
+  sigmoidEnabled: boolean;
+  /** 天平 β 激进系数（0~8）：信号→权重敏感度，默认 2。 */
+  sigmoidBeta: number;
+  /** 天平 γ 库存偏置系数（0~8）：弹簧恢复力，默认 1。 */
+  sigmoidGamma: number;
+  /** 天平最小调仓阈值（权重百分点 0.5~30）：楔形粉尘半宽，默认 5。 */
+  sigmoidMinRebalancePct: number;
   // 注：卡尔曼信号平滑已改为策略实例级开关（数学模型预处理层与策略解耦，
   // 见 StrategyInstance.kalmanSmoothing），不再是全局设置；旧存储里的
   // kalmanEnabled 字段会被忽略，各实例默认关、行为不变。
+  /** AI 数学分析定时自动开关：默认关；开=按间隔自动生成结构化分析进活动日志，只分析不下单。 */
+  aiMathAutoAnalysisEnabled: boolean;
+  /** AI 数学分析定时间隔（分钟，5~1440）；开关关时不生效。 */
+  aiMathAutoAnalysisIntervalMinutes: number;
   /** 最近一次变更时间（Unix 毫秒），页面展示与日志对账用。 */
   updatedAt: number;
 }
@@ -82,6 +101,8 @@ const BOOLEAN_KEYS = [
   "garchEnabled",
   "kellyEnabled",
   "varEnabled",
+  "sigmoidEnabled",
+  "aiMathAutoAnalysisEnabled",
 ] as const;
 const AMOUNT_KEYS = ["maxSingleMarginUsdt", "maxPositionNotionalUsdt", "dailyMaxLossUsdt"] as const;
 /** 数学风控数值参数：键名 -> [最小值, 最大值, 单位说明]，校验与日志共用。 */
@@ -90,6 +111,10 @@ const MATH_NUMBER_KEYS = {
   garchLookbackBars: [50, 1000, "根"],
   varLimitPct: [0.5, 50, "% 权益"],
   varLookbackBars: [50, 1000, "根"],
+  sigmoidBeta: [0, 8, ""],
+  sigmoidGamma: [0, 8, ""],
+  sigmoidMinRebalancePct: [0.5, 30, "个百分点"],
+  aiMathAutoAnalysisIntervalMinutes: [5, 1440, "分钟"],
 } as const;
 
 /** 字段中文名：变更日志与拦截提示共用，避免各处文案不一致。 */
@@ -98,8 +123,8 @@ export const SETTING_LABELS: Record<keyof Omit<GlobalTradingSettings, "updatedAt
   autoTradingEnabled: "自动交易总开关",
   directionMode: "策略方向控制",
   blockNewPositions: "禁止策略新开仓",
-  blockStrategySellExisting: "禁止策略卖出已有仓位",
-  blockStopLossSell: "禁止止损卖出",
+  blockStrategySellExisting: "禁止策略平仓已有仓位",
+  blockStopLossSell: "禁止止损平仓",
   maxSingleMarginUsdt: "单笔最大保证金",
   maxPositionNotionalUsdt: "最大持仓名义价值",
   dailyMaxLossUsdt: "每日最大亏损停机",
@@ -110,6 +135,12 @@ export const SETTING_LABELS: Record<keyof Omit<GlobalTradingSettings, "updatedAt
   varEnabled: "VaR/CVaR 事前限额",
   varLimitPct: "单笔 VaR 限额",
   varLookbackBars: "VaR 回看根数",
+  sigmoidEnabled: "Sigmoid 动态天平仓位",
+  sigmoidBeta: "天平 β 激进系数",
+  sigmoidGamma: "天平 γ 库存偏置系数",
+  sigmoidMinRebalancePct: "天平最小调仓阈值",
+  aiMathAutoAnalysisEnabled: "AI 数学分析定时自动",
+  aiMathAutoAnalysisIntervalMinutes: "AI 数学分析间隔",
 };
 
 /**
@@ -138,6 +169,15 @@ export class GlobalTradingSettingsModel {
       varEnabled: false,
       varLimitPct: 10,
       varLookbackBars: 250,
+      // Sigmoid 天平默认关闭：ETH 回测对比固定 50% 基线后再决定是否开启
+      // （结论见 docs/Sigmoid动态天平第二阶段.md），关时行为与现状一致。
+      sigmoidEnabled: false,
+      sigmoidBeta: 2,
+      sigmoidGamma: 1,
+      sigmoidMinRebalancePct: 5,
+      // AI 数学分析定时默认关：只分析不下单，是否定时由用户在数据模型 tab 手动开。
+      aiMathAutoAnalysisEnabled: false,
+      aiMathAutoAnalysisIntervalMinutes: 60,
       updatedAt: 0,
     };
   }
@@ -204,7 +244,7 @@ export class GlobalTradingSettingsModel {
         throw new Error(`${SETTING_LABELS[key]}必须是 ${min} 到 ${max} ${unit} 之间`);
       }
       // 回看根数必须是整数，波动率/限额允许小数。
-      next[key] = key.endsWith("Bars") ? Math.floor(value) : value;
+      next[key] = key.endsWith("Bars") || key.endsWith("Minutes") ? Math.floor(value) : value;
       touched = true;
     }
     if (!touched) throw new Error("没有可更新的设置项");
@@ -249,13 +289,16 @@ export class GlobalTradingSettingsModel {
     desiredMarginUsdt: number,
     leverage: number,
     dailyPnlUsdt: number,
+    /** 入场方向：long=开多（买单），short=开空（卖单）。默认 long，存量调用不变。 */
+    positionSide: "long" | "short" = "long",
   ): GuardDecision {
     if (!settings.masterTradingEnabled) {
       return { allowed: false, reason: "全局交易总开关已关闭，禁止新开仓（设置页可重新打开）" };
     }
     if (source === "manual") return { allowed: true, reason: null, marginUsdt: desiredMarginUsdt, capped: false };
     if (!settings.autoTradingEnabled) return { allowed: false, reason: "自动交易总开关已关闭，策略不入场" };
-    if (settings.directionMode === "sellOnly") return { allowed: false, reason: "方向控制为「只卖不买」，策略不入场" };
+    if (positionSide === "long" && settings.directionMode === "sellOnly") return { allowed: false, reason: "方向控制为「只卖不买」，策略不开多（可开空）" };
+    if (positionSide === "short" && settings.directionMode === "buyOnly") return { allowed: false, reason: "方向控制为「只买不卖」，策略不开空（可开多）" };
     if (settings.blockNewPositions) return { allowed: false, reason: "已开启「禁止策略新开仓」，只允许已有仓位退出" };
     if (settings.dailyMaxLossUsdt > 0 && dailyPnlUsdt <= -settings.dailyMaxLossUsdt) {
       return { allowed: false, reason: `当日亏损 ${Math.abs(dailyPnlUsdt).toFixed(2)} USDT 已达到每日最大亏损 ${settings.dailyMaxLossUsdt} USDT，自动交易停机` };
@@ -272,23 +315,28 @@ export class GlobalTradingSettingsModel {
   /**
    * 平仓守卫：信号卖出与止损卖出分开控制。
    * - 手动卖出：只看全局总开关。
-   * - 止损卖出：只看 blockStopLossSell（总开关/自动开关/方向都不拦止损，
-   *   避免熔断时仓位失去保护；要连止损一起停必须单独打开危险开关）。
-   * - 信号卖出：看总开关、自动开关、禁止卖出已有仓位、只买不卖方向。
+   * - 止损平仓（平多/平空）：只看 blockStopLossSell（总开关/自动开关/方向/
+   *   禁止平仓都不拦止损，避免熔断时仓位失去保护；要连止损一起停必须
+   *   单独打开危险开关）。
+   * - 信号平仓：看总开关、自动开关、禁止平仓已有仓位与方向（平多是卖单、
+   *   只买不卖时拦；平空是买单、只卖不买时拦）。
+   * @param positionSide 被平仓位方向，默认 long（存量调用不变）。
    */
-  public static checkClose(settings: GlobalTradingSettings, kind: CloseKind): GuardDecision {
+  public static checkClose(settings: GlobalTradingSettings, kind: CloseKind, positionSide: "long" | "short" = "long"): GuardDecision {
+    const closeLabel = positionSide === "short" ? "平空" : "平多";
     if (kind === "stopLoss") {
       return settings.blockStopLossSell
-        ? { allowed: false, reason: "已开启「禁止止损卖出」，止损触发但不平仓（危险设置）" }
+        ? { allowed: false, reason: `已开启「禁止止损平仓」，止损触发但不${closeLabel}（危险设置）` }
         : { allowed: true, reason: null };
     }
     if (!settings.masterTradingEnabled) {
-      return { allowed: false, reason: "全局交易总开关已关闭，禁止卖出（止损除外）" };
+      return { allowed: false, reason: `全局交易总开关已关闭，禁止${closeLabel}（止损除外）` };
     }
     if (kind === "manual") return { allowed: true, reason: null };
-    if (!settings.autoTradingEnabled) return { allowed: false, reason: "自动交易总开关已关闭，策略不按信号卖出（止损仍生效）" };
-    if (settings.blockStrategySellExisting) return { allowed: false, reason: "已开启「禁止策略卖出已有仓位」，信号卖出被拦截（止损仍生效）" };
-    if (settings.directionMode === "buyOnly") return { allowed: false, reason: "方向控制为「只买不卖」，信号卖出被拦截（止损仍生效）" };
+    if (!settings.autoTradingEnabled) return { allowed: false, reason: `自动交易总开关已关闭，策略不按信号${closeLabel}（止损仍生效）` };
+    if (settings.blockStrategySellExisting) return { allowed: false, reason: `已开启「禁止策略平仓已有仓位」，信号${closeLabel}被拦截（止损仍生效）` };
+    if (positionSide === "long" && settings.directionMode === "buyOnly") return { allowed: false, reason: "方向控制为「只买不卖」，信号平多被拦截（止损仍生效）" };
+    if (positionSide === "short" && settings.directionMode === "sellOnly") return { allowed: false, reason: "方向控制为「只卖不买」，信号平空被拦截（止损仍生效）" };
     return { allowed: true, reason: null };
   }
 }

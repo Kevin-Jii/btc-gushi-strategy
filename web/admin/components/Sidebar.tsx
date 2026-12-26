@@ -7,12 +7,12 @@
  */
 import { Component } from "react";
 import type { ReactElement } from "react";
-import { Activity, Bot, LayoutDashboard, Settings, Target, Wallet } from "lucide-react";
+import { Activity, Bot, Dna, Grid3x3, LayoutDashboard, Settings, Target, Wallet } from "lucide-react";
 import type { DashboardState } from "../../../src/dashboard/dashboard-types.js";
 import type { SocketStatus } from "../services/DashboardSocket.js";
 
 /** 后台页面标识，App 用它决定内容区渲染哪个页面。 */
-export type AdminPage = "overview" | "positions" | "strategy" | "ai" | "activity" | "settings";
+export type AdminPage = "overview" | "positions" | "strategy" | "evolution" | "markov" | "ai" | "activity" | "settings";
 
 interface SidebarProps {
   page: AdminPage;
@@ -27,6 +27,8 @@ export class Sidebar extends Component<SidebarProps> {
     { page: "overview", label: "总览", icon: <LayoutDashboard size={18} /> },
     { page: "positions", label: "持仓与账户", icon: <Wallet size={18} /> },
     { page: "strategy", label: "策略信号", icon: <Target size={18} /> },
+    { page: "evolution", label: "进化实验室", icon: <Dna size={18} /> },
+    { page: "markov", label: "概率矩阵", icon: <Grid3x3 size={18} /> },
     { page: "ai", label: "AI 审核", icon: <Bot size={18} /> },
     { page: "activity", label: "运行日志", icon: <Activity size={18} /> },
     { page: "settings", label: "设置", icon: <Settings size={18} /> },

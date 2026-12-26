@@ -95,8 +95,18 @@ export interface TradingClient {
   /** 市价买入；永续合约时 quoteOrderQty 表示保证金金额（名义=保证金×杠杆），现货时表示花费金额。 */
   marketBuy(symbol: string, quoteOrderQty: number, leverage?: number, contracts?: number): Promise<OrderFill>;
 
-  /** 市价卖出（使用基础货币数量） */
+  /** 市价卖出平多（使用基础货币数量，reduceOnly 封顶，绝不卖超反手）。 */
   marketSell(symbol: string, quantity: number): Promise<OrderFill>;
+
+  /**
+   * 市价开空（永续）：quoteOrderQty=保证金，名义=保证金×杠杆。
+   * 净仓模式 posSide=net + side=sell（不带 reduceOnly）；已有净多头时必须拒绝，
+   * 反手须先平多再开空，绝不一单净额反手。现货客户端不实现。
+   */
+  marketOpenShort?(symbol: string, quoteOrderQty: number, leverage?: number, contracts?: number): Promise<OrderFill>;
+
+  /** 市价平空（基础货币数量）：side=buy + reduceOnly，按实际空头持仓封顶防买超反手开多。 */
+  marketCloseShort?(symbol: string, quantity: number): Promise<OrderFill>;
 
   /** 获取订单详情 */
   getOrder(symbol: string, orderId: string): Promise<OrderFill>;

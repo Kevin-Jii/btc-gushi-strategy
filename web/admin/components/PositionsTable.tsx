@@ -33,7 +33,7 @@ export class PositionsTable extends Component<{ state: DashboardState }> {
               {positions.map((item, index) => (
                 <tr key={`${item.symbol}-${index}`}>
                   <td>{item.symbol}</td>
-                  <td className={`align-left ${item.side === "long" ? "up" : "down"}`}>{item.side === "long" ? "多" : "空"}</td>
+                  <td className="align-left"><span className={`badge ${item.side === "long" ? "up" : "down"}`}>{item.side === "long" ? "多头" : "空头"}</span></td>
                   <td>{FormatService.quantity(item.quantity)}</td>
                   <td>{FormatService.price(item.entryPrice)}</td>
                   <td>{FormatService.price(item.markPrice)}</td>

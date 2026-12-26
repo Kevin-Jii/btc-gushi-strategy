@@ -20,9 +20,11 @@ import type { AdminPage } from "./components/Sidebar.js";
 import { OverviewPage } from "./pages/OverviewPage.js";
 import { PositionsPage } from "./pages/PositionsPage.js";
 import { StrategyPage } from "./pages/StrategyPage.js";
+import { EvolutionPage } from "./pages/EvolutionPage.js";
 import { AiPage } from "./pages/AiPage.js";
 import { ActivityPage } from "./pages/ActivityPage.js";
 import { SettingsPage } from "./pages/SettingsPage.js";
+import { MarkovPage } from "./math-models/MarkovPage.js";
 import { ConnectionOverlay } from "./components/ConnectionOverlay.js";
 
 /** 后端未连通时的空状态：字段与 DashboardState 一一对应，页面据此显示“--/暂无”。 */
@@ -33,7 +35,7 @@ const EMPTY_STATE: DashboardState = {
   strategy: { buy: null, sell: null, trendFilter: null, entrySignal: null, support: null, resistance: null },
   account: { balances: [], quoteAsset: "USDT", quoteFree: 0, quoteLocked: 0, baseAsset: "BTC", baseFree: 0, baseLocked: 0, estimatedEquity: 0 },
   position: null, exchangePositions: [], lastAction: null,
-  ai: { enabled: false, decisionMode: "advisory", model: "gpt-4o-mini", latest: null, history: [], outcomeReviews: [] },
+  ai: { enabled: false, decisionMode: "advisory", model: "gpt-4o-mini", latest: null, history: [], outcomeReviews: [], mathAnalysis: null, mathAnalysisHistory: [] },
   activity: [], strategies: [], strategyInstances: [], orders: [],
   automation: { enabled: false, strategyIds: [] }, executions: [],
   // 设置与数学读数必须补齐全部字段：刷新恢复到设置页时首屏先渲染空状态，
@@ -45,7 +47,7 @@ const EMPTY_STATE: DashboardState = {
 /** 当前页面持久化键：只存页面标识，不涉及任何交易数据。 */
 const PAGE_STORAGE_KEY = "admin-page";
 /** 合法页面标识集合：hash / localStorage 里的值先过这道校验，非法一律回退默认总览。 */
-const ADMIN_PAGES: ReadonlySet<string> = new Set(["overview", "positions", "strategy", "ai", "activity", "settings"]);
+const ADMIN_PAGES: ReadonlySet<string> = new Set(["overview", "positions", "strategy", "evolution", "markov", "ai", "activity", "settings"]);
 
 /** 把任意来源的字符串解析成合法页面标识，非法返回 null（调用方决定回退顺序）。 */
 function parseAdminPage(value: string | null | undefined): AdminPage | null {
@@ -309,6 +311,10 @@ export class App extends Component<Record<string, never>, AppState> {
         return <PositionsPage state={dashboard} />;
       case "strategy":
         return <StrategyPage state={dashboard} api={this.api} />;
+      case "evolution":
+        return <EvolutionPage state={dashboard} api={this.api} />;
+      case "markov":
+        return <MarkovPage state={dashboard} api={this.api} />;
       case "ai":
         return <AiPage state={dashboard} api={this.api} />;
       case "activity":

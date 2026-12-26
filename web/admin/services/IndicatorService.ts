@@ -51,6 +51,20 @@ export class IndicatorService {
     return result;
   }
 
+  /**
+   * Williams Fractals（威廉分型，左右各 2 根严格极值）：只返回已确认分型
+   * （中心根右侧 2 根已存在），与后端 ema-fractal-rules 同口径防未来数据。
+   */
+  public static fractals(candles: IndicatorCandle[]): { up: number[]; down: number[] } {
+    const up: number[] = []; const down: number[] = [];
+    for (let i = 2; i + 2 < candles.length; i += 1) {
+      const c = candles[i]!;
+      if (c.high > candles[i-1]!.high && c.high > candles[i-2]!.high && c.high > candles[i+1]!.high && c.high > candles[i+2]!.high) up.push(i);
+      if (c.low < candles[i-1]!.low && c.low < candles[i-2]!.low && c.low < candles[i+1]!.low && c.low < candles[i+2]!.low) down.push(i);
+    }
+    return { up, down };
+  }
+
   /** MACD(12,26,9)：DIF=EMA12-EMA26，DEA=DIF 的 EMA9，柱=2*(DIF-DEA)（国内终端口径）。 */
   public static macd(closes: number[], fast = 12, slow = 26, signal = 9): MacdResult {
     const emaFast = IndicatorService.emaRaw(closes, fast);
