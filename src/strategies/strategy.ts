@@ -3,21 +3,26 @@
  *  * 主要 class：StrategyEngine（静态逐根评估 + 实例增量评估）。入场口径：趋势过滤+量能确认+G1-G4。
  */
 import type { StrategyConfig } from "../config/strategy.config.js";
-import { defaultStrategyConfig } from "../config/strategy.config.js";
+import {
+  StrategyConfigValidator,
+  defaultStrategyConfig,
+} from "../config/strategy.config.js";
 import { calculateIndicators } from "../data/market-data.js";
 import { calculateBias } from "../indicators/moving-average.js";
 import type { Candle, IndicatorData, StrategySignal } from "../data/types.js";
-import {
-  checkG1,
-  checkG2,
-  checkG3,
-  checkG4,
-  checkG5,
-  checkG6,
-  checkG7,
-  checkG8,
-  type GushiContext,
-} from "./gushi.js";
+import { GushiContextBuilder, GushiRules, type GushiContext } from "./gushi.js";
+import { createLogger, type Logger } from "../utils/logger.js";
+
+/**
+ * 历史窗口长度告警间隔（B 档 2）：选「不截断 + 监控」而非截断。
+ * 截断会改变均线滚动和的浮点累积起点，MA 出现约 1e-12 量级漂移，
+ * 理论上可能翻转极端临界比较，为省内存冒信号漂移风险不划算；
+ * 不截断时每根 K 线+指标约数百字节，5000 根也只是 MB 量级，
+ * 1h 周期要连续跑约 208 天才到首个阈值，切换标的/周期或重启
+ * 即清零。长度每跨过一个间隔打一条 warn（不逐根刷屏），
+ * 长时间运行异常增长时日志里能看见。
+ */
+export const STRATEGY_HISTORY_WARN_EVERY = 5000;
 
 export interface StrategyEvaluation {
   context: GushiContext;
@@ -50,8 +55,21 @@ private readonly candles: Candle[] = [];
     StrategyConfig,
     "fastMA" | "midMA" | "slowMA" | "volumeMA" | "volumeMultiplier" | "supportLookback" | "breakoutLookback"
   > | null = null;
+  /** 下一次历史长度告警的阈值，跨过后推进一个间隔，保证不刷屏。 */
+  private nextHistoryWarnLength = STRATEGY_HISTORY_WARN_EVERY;
 
-  public constructor(private readonly config: StrategyConfig = defaultStrategyConfig) {}
+  public constructor(
+    private readonly config: StrategyConfig = defaultStrategyConfig,
+    private readonly logger: Logger = createLogger("strategy-engine"),
+  ) {
+    // 参数层校验：周期顺序错/负阈值等在构造时明确抛错，不带病运行。
+    StrategyConfigValidator.validateStrategyConfig(this.config);
+  }
+
+  /** 当前保留的历史 K 线根数（不截断，监控/排查内存增长用）。 */
+  public get historyLength(): number {
+    return this.candles.length;
+  }
 
   public evaluate(
     candles: Candle[],
@@ -69,8 +87,20 @@ private readonly candles: Candle[] = [];
    * 信号语义零变化；首次调用或指标配置被改动时走全量重算重建状态。
    */
   public process(candle: Candle): StrategyEvaluation | null {
+    // 先校验再收 K 线：配置被外部改坏时明确抛错且不消费这根 K 线，
+    // 修正配置后重喂同一根即可恢复，增量状态不被坏配置污染。
+    StrategyConfigValidator.validateStrategyConfig(this.config);
     this.candles.push(candle);
     const index = this.candles.length - 1;
+    // 历史窗口监控（B 档 2）：不截断保浮点逐位一致，只在长度
+    // 跨过阈值间隔时告警一条，提醒长时间运行的内存增长。
+    if (this.candles.length >= this.nextHistoryWarnLength) {
+      this.logger.warn(
+        `葛氏引擎历史窗口已达 ${this.candles.length} 根（不截断保信号逐位一致，` +
+          `内存随根数缓慢增长；切换标的/周期或重启即清零）`,
+      );
+      this.nextHistoryWarnLength += STRATEGY_HISTORY_WARN_EVERY;
+    }
     // indicators 长度与 index 对不齐（上次全量重算抛错等）也走全量恢复，
     // 绝不增量错位。
     if (this.indicatorConfigSnapshot === null || !this.indicatorConfigUnchanged() || this.indicators.length !== index) {
@@ -191,103 +221,25 @@ private readonly candles: Candle[] = [];
   }
 
 /**
- * 创建一根 K 线的规则快照。至少需要六根历史 K 线，
- * 因为 G1/G6/G4 会检查更早的 MA60/MA120 值。
+ * 创建一根 K 线的规则快照：委托与插件共用的 GushiContextBuilder，
+ * 字段取数与有限性检查只有一份（含 B 档 3 补齐的
+ * prevMA120/ma120_6/resistance/support，坏数据整根返回 null）。
  */
 public static buildGushiContext(
   candles: Candle[],
   indicators: IndicatorData[],
   index: number,
 ): GushiContext | null {
-  if (index < 6 || index >= candles.length || index >= indicators.length) return null;
-
-  const current = candles[index];
-  const previous = candles[index - 1];
-  const twoBarsAgo = candles[index - 2];
-  const currentIndicators = indicators[index];
-  const previousIndicators = indicators[index - 1];
-  const threeBarsAgoIndicators = indicators[index - 3];
-  const fourBarsAgoIndicators = indicators[index - 4];
-  const fiveBarsAgoIndicators = indicators[index - 5];
-  const sixBarsAgoIndicators = indicators[index - 6];
-  if (
-    !current ||
-    !previous ||
-    !twoBarsAgo ||
-    !currentIndicators ||
-    !previousIndicators ||
-    !threeBarsAgoIndicators ||
-    !fourBarsAgoIndicators ||
-    !fiveBarsAgoIndicators ||
-    !sixBarsAgoIndicators
-  ) {
-    return null;
-  }
-
-  // MA 在预热阶段可能是 NaN；返回 null 可以阻止不完整的信号。
-  // 逐项有限性检查（顺序与原数组版一致），不建临时数组。
-  if (
-    !Number.isFinite(current.close) ||
-    !Number.isFinite(previous.close) ||
-    !Number.isFinite(twoBarsAgo.close) ||
-    !Number.isFinite(previous.open) ||
-    !Number.isFinite(previous.low) ||
-    !Number.isFinite(previous.high) ||
-    !Number.isFinite(currentIndicators.ma20) ||
-    !Number.isFinite(currentIndicators.ma60) ||
-    !Number.isFinite(currentIndicators.ma120) ||
-    !Number.isFinite(previousIndicators.ma60) ||
-    !Number.isFinite(threeBarsAgoIndicators.ma60) ||
-    !Number.isFinite(fourBarsAgoIndicators.ma60) ||
-    !Number.isFinite(fiveBarsAgoIndicators.ma60) ||
-    !Number.isFinite(sixBarsAgoIndicators.ma60) ||
-    !Number.isFinite(previousIndicators.bias60) ||
-    !Number.isFinite(currentIndicators.bias60) ||
-    !Number.isFinite(currentIndicators.resistance) ||
-    !Number.isFinite(currentIndicators.support)
-  ) {
-    return null;
-  }
-
-  return {
-    currentPrice: current.close,
-    prevClose: previous.close,
-    prev2Close: twoBarsAgo.close,
-    prevOpen: previous.open,
-    prevLow: previous.low,
-    prevHigh: previous.high,
-    ma20: currentIndicators.ma20,
-    ma60: currentIndicators.ma60,
-    ma120: currentIndicators.ma120,
-    prevMA120: previousIndicators.ma120,
-    ma120_6: sixBarsAgoIndicators.ma120,
-    prevMA60: previousIndicators.ma60,
-    ma60_3: threeBarsAgoIndicators.ma60,
-    ma60_4: fourBarsAgoIndicators.ma60,
-    ma60_5: fiveBarsAgoIndicators.ma60,
-    ma60_6: sixBarsAgoIndicators.ma60,
-    prevBias60: previousIndicators.bias60,
-    bias60: currentIndicators.bias60,
-    volumeConfirm: currentIndicators.volumeConfirm,
-    resistance: currentIndicators.resistance,
-    support: currentIndicators.support,
-  };
+  return GushiContextBuilder.build(candles, indicators, index);
 }
 
 /** 将 MA 趋势过滤、成交量过滤与第一条匹配的 G 法则组合起来。 */
 public static generateSignal(ctx: GushiContext, config: StrategyConfig): StrategySignal {
-  let buy: StrategySignal["buy"] = null;
-  let sell: StrategySignal["sell"] = null;
-
-  if (checkG1(ctx, config)) buy = "G1";
-  else if (checkG2(ctx, config)) buy = "G2";
-  else if (checkG3(ctx, config)) buy = "G3";
-  else if (checkG4(ctx, config)) buy = "G4";
-
-  if (checkG5(ctx, config)) sell = "G5";
-  else if (checkG6(ctx, config)) sell = "G6";
-  else if (checkG7(ctx, config)) sell = "G7";
-  else if (checkG8(ctx, config)) sell = "G8";
+  // 直接调用方也受参数校验保护：负阈值等非法配置明确抛错。
+  StrategyConfigValidator.validateStrategyConfig(config);
+  // 买卖规则选择与插件共用 GushiRules 的优先级/短路实现。
+  const buy = GushiRules.selectBuyRule(ctx, config);
+  const sell = GushiRules.selectSellRule(ctx, config);
 
   return {
     buy,
@@ -304,7 +256,8 @@ public static checkTrendFilter(
   prevMA120: number,
   ma120_6: number,
 ): boolean {
-  return ma60 > ma120 && ma120 >= prevMA120 && ma120 >= ma120_6;
+  // 委托 GushiRules 同一实现，插件与主路径趋势过滤口径一致。
+  return GushiRules.checkTrendFilter(ma60, ma120, prevMA120, ma120_6);
 }
 
 /** 使用与回测相同的流程评估一根历史 K 线。 */
@@ -314,6 +267,8 @@ public static evaluateStrategyAtIndex(
   index: number,
   config: StrategyConfig,
 ): StrategyEvaluation | null {
+  // 回测逐根评估同样先校验配置：非法参数明确抛错，不静默出信号。
+  StrategyConfigValidator.validateStrategyConfig(config);
   const context = StrategyEngine.buildGushiContext(candles, indicators, index);
   if (!context) return null;
 

@@ -22,14 +22,32 @@ private static ema(values: number[], period: number): number[] {
   return result;
 }
 
-/** MACD(12,26,9) 序列；只使用当前及之前的收盘价，避免未来数据。 */
+/**
+ * MACD(12,26,9) 序列；只使用当前及之前的收盘价，避免未来数据。
+ * B 档 7 口径对齐（与 indicators/core 计算器、前端图表一致）：
+ * - DEA 只吃有效 DIF 段（slow-1 起），种子为前 signal 个有效 DIF 的
+ *   SMA，首个 MACD 点在 slow+signal-2；旧版把预热段 DIF（快慢 EMA
+ *   尚未成熟）也喂给 DEA 递推，种子被拉偏。
+ * - 柱 = 2×(DIF-DEA)（国内终端口径，与前端 IndicatorService 一致）；
+ *   旧版为 1×。柱只是正数缩放，不改变金叉/死叉符号与柱升降比较，
+ *   信号判断零变化，只影响展示数值与快照读数。
+ */
 public static calculateMacd(closes: number[], fast = 12, slow = 26, signal = 9): Array<MacdPoint | null> {
-  if (closes.length < slow) return closes.map(() => null);
+  const firstValid = slow + signal - 2;
+  if (closes.length <= firstValid) return closes.map(() => null);
   const fastEma = MacdIndicator.ema(closes, fast);
   const slowEma = MacdIndicator.ema(closes, slow);
   const dif = closes.map((_, index) => fastEma[index]! - slowEma[index]!);
-  const dea = MacdIndicator.ema(dif, signal);
-  return closes.map((_, index) => index < slow - 1 ? null : { dif: dif[index]!, dea: dea[index]!, histogram: dif[index]! - dea[index]! });
+  // DEA 种子：有效 DIF 段前 signal 个的 SMA（顺序累加）。
+  let seedSum = 0;
+  for (let index = slow - 1; index <= firstValid; index += 1) seedSum += dif[index]!;
+  let dea = seedSum / signal;
+  const alphaSignal = 2 / (signal + 1);
+  return closes.map((_, index) => {
+    if (index < firstValid) return null;
+    if (index > firstValid) dea = dif[index]! * alphaSignal + dea * (1 - alphaSignal);
+    return { dif: dif[index]!, dea, histogram: 2 * (dif[index]! - dea) };
+  });
 }
 
 public static calculateEma(values: number[], period: number): Array<number | null> {
@@ -53,23 +71,36 @@ public static calculateMacdLastTwo(
     const all = MacdIndicator.calculateMacd(closes, fast, slow, signal);
     return [all[all.length - 2] ?? null, all[all.length - 1] ?? null];
   }
-  if (closes.length < slow) return [null, null];
+  const firstValid = slow + signal - 2;
+  if (closes.length <= firstValid) return [null, null];
   const alphaFast = 2 / (fast + 1);
   const alphaSlow = 2 / (slow + 1);
   const alphaSignal = 2 / (signal + 1);
   let fastEma = closes[0]!;
   let slowEma = closes[0]!;
   let dif = fastEma - slowEma;
-  let dea = dif;
+  // DEA 种子与全量版同口径：累加有效 DIF 段（slow-1..firstValid）的
+  // 前 signal 个取 SMA，之后逐根 EMA 递推；柱 = 2×(DIF-DEA)。
+  let seedSum = 0;
+  let dea = 0;
   let previous: MacdPoint | null = null;
-  let current: MacdPoint | null = slow - 1 === 0 ? { dif, dea, histogram: dif - dea } : null;
-  for (let index = 1; index < closes.length; index += 1) {
+  let current: MacdPoint | null = null;
+  for (let index = 0; index < closes.length; index += 1) {
+    if (index > 0) {
+      fastEma = closes[index]! * alphaFast + fastEma * (1 - alphaFast);
+      slowEma = closes[index]! * alphaSlow + slowEma * (1 - alphaSlow);
+      dif = fastEma - slowEma;
+    }
     previous = current;
-    fastEma = closes[index]! * alphaFast + fastEma * (1 - alphaFast);
-    slowEma = closes[index]! * alphaSlow + slowEma * (1 - alphaSlow);
-    dif = fastEma - slowEma;
-    dea = dif * alphaSignal + dea * (1 - alphaSignal);
-    current = index < slow - 1 ? null : { dif, dea, histogram: dif - dea };
+    if (index < slow - 1) { current = null; continue; }
+    if (index <= firstValid) {
+      seedSum += dif;
+      if (index < firstValid) { current = null; continue; }
+      dea = seedSum / signal;
+    } else {
+      dea = dif * alphaSignal + dea * (1 - alphaSignal);
+    }
+    current = { dif, dea, histogram: 2 * (dif - dea) };
   }
   return [previous, current];
 }

@@ -34,7 +34,7 @@ export class LiveStrategyEvaluator {
     if (!snapshot) return null;
     const buy = shouldBuyMacdKdj(snapshot, defaultMacdKdjConfig);
     const sell = shouldSellMacdKdj(snapshot);
-    const signal = { buy: buy ? "MACD_KDJ_BUY" : null, sell: sell ? "MACD_KDJ_EXIT" : null, ...(buy ? { buyReason: `MACD/KDJ 共振评分 ${snapshot.score}/10` } : {}), ...(sell ? { sellReason: "MACD 动能衰竭并跌破 EMA20" } : {}) } as unknown as DataStrategySignal;
+    const signal = { buy: buy ? "MACD_KDJ_BUY" : null, sell: sell ? "MACD_KDJ_EXIT" : null, ...(buy ? { buyReason: `MACD/KDJ 共振评分 ${snapshot.score}/10` } : {}), ...(sell ? { sellReason: "MACD 死叉且柱收缩（动能衰竭）" } : {}) } as unknown as DataStrategySignal;
     return { context: { currentPrice: candle.close, prevClose: candle.close, prev2Close: candle.close, prevOpen: candle.open, prevLow: candle.low, prevHigh: candle.high, ma20: snapshot.ema20, ma60: snapshot.ema20, ma120: snapshot.ema20, prevMA120: snapshot.ema20, ma120_6: snapshot.ema20, prevMA60: snapshot.ema20, ma60_3: snapshot.ema20, ma60_4: snapshot.ema20, ma60_5: snapshot.ema20, ma60_6: snapshot.ema20, prevBias60: 0, bias60: 0, volumeConfirm: snapshot.volumeConfirmed, resistance: candle.high, support: candle.low }, signal, trendFilter: snapshot.hardConditions.emaTrend, entrySignal: buy };
   }
 

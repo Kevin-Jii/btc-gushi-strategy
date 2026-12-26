@@ -1,90 +1,49 @@
 /**
- * 葛氏八法则规则实现
+ * 葛氏八法则规则（插件入口）：只做委托，不再复制规则实现。
+ * 规则唯一实现在主路径 strategies/gushi.ts 的 GushiRules；
+ * 插件配置先经 GushiConfigAdapter 逐字段映射为规则阈值配置，
+ * 再调用同一套 G1-G8，保证插件与实盘/回测口径永远一致。
  */
 
+import { GushiRules } from "../gushi.js";
 import type { GushiContext } from "./gushi-context.js";
-import type { GushiStrategyConfig } from "./gushi-config.js";
+import { GushiConfigAdapter, type GushiStrategyConfig } from "./gushi-config.js";
 
-/** G1：当前价格重新站上趋平或上行的 MA60。 */
 /**
- * 葛氏八法则规则（插件版）：与主路径同口径，供 GushiStrategy 插件评估使用。
+ * 葛氏八法则规则（插件版委托层）：签名保持不变，
+ * 内部全部转发主路径 GushiRules，改规则只改一处。
  */
 export class GushiPluginRules {
 public static checkG1(ctx: GushiContext, config: GushiStrategyConfig): boolean {
-  const maFlattening =
-    ctx.ma60_5 > ctx.ma60_3 &&
-    ctx.ma60_3 > ctx.prevMA60 &&
-    ctx.ma60 >= ctx.prevMA60;
-  const priceCross = ctx.prevClose <= ctx.prevMA60 && ctx.currentPrice > ctx.ma60;
-  return maFlattening && priceCross;
+  return GushiRules.checkG1(ctx, GushiConfigAdapter.toRuleConfig(config));
 }
 
-/** G2：既有趋势回踩 MA60 后恢复上行。 */
 public static checkG2(ctx: GushiContext, config: GushiStrategyConfig): boolean {
-  return (
-    ctx.prev2Close > ctx.ma60_3 &&
-    ctx.prevLow <= ctx.prevMA60 * (1 + config.pullbackTolerance) &&
-    ctx.prevClose >= ctx.prevMA60 &&
-    ctx.currentPrice > ctx.prevClose &&
-    ctx.ma60 >= ctx.prevMA60
-  );
+  return GushiRules.checkG2(ctx, GushiConfigAdapter.toRuleConfig(config));
 }
 
-/** G3：价格以可配置的缓冲幅度重新站上 MA60。 */
 public static checkG3(ctx: GushiContext, config: GushiStrategyConfig): boolean {
-  return (
-    ctx.prevClose < ctx.prevMA60 &&
-    ctx.currentPrice > ctx.ma60 * (1 + config.reclaimBuffer) &&
-    ctx.ma60 > ctx.prevMA60
-  );
+  return GushiRules.checkG3(ctx, GushiConfigAdapter.toRuleConfig(config));
 }
 
-/** G4：市场深度超卖后反弹，同时长期趋势仍然有效。 */
 public static checkG4(ctx: GushiContext, config: GushiStrategyConfig): boolean {
-  const oversold = ctx.bias60 <= -config.g4BiasThreshold;
-  const rebound = ctx.currentPrice > ctx.prevClose && ctx.currentPrice > ctx.prevOpen;
-  const longTrendOk = ctx.ma120 >= ctx.ma60_6;
-  return oversold && rebound && longTrendOk;
+  return GushiRules.checkG4(ctx, GushiConfigAdapter.toRuleConfig(config));
 }
 
-/** G5：过度上涨的行情开始回撤。 */
 public static checkG5(ctx: GushiContext, config: GushiStrategyConfig): boolean {
-  const overextended = ctx.bias60 >= config.g5BiasThreshold;
-  const pullback = ctx.currentPrice < ctx.prevClose && ctx.bias60 < ctx.prevBias60;
-  return overextended && pullback && ctx.ma60 > ctx.prevMA60;
+  return GushiRules.checkG5(ctx, GushiConfigAdapter.toRuleConfig(config));
 }
 
-/** G6：MA60 经历上行、近似走平后开始向下。 */
 public static checkG6(ctx: GushiContext, config: GushiStrategyConfig): boolean {
-  const maWasRising =
-    ctx.ma60_5 < ctx.ma60_4 &&
-    ctx.ma60_4 < ctx.ma60_3 &&
-    ctx.ma60_3 <= ctx.prevMA60;
-  const maWasFlat =
-    ctx.ma60_3 !== 0 &&
-    Math.abs((ctx.prevMA60 - ctx.ma60_3) / ctx.ma60_3) <= config.maFlatTolerance;
-  const maTurnDown = ctx.ma60 < ctx.prevMA60;
-  const priceBreakDown = ctx.prevClose >= ctx.prevMA60 && ctx.currentPrice < ctx.ma60;
-  return maWasRising && maWasFlat && maTurnDown && priceBreakDown;
+  return GushiRules.checkG6(ctx, GushiConfigAdapter.toRuleConfig(config));
 }
 
-/** G7：重新站上 MA60 失败后转弱。 */
 public static checkG7(ctx: GushiContext, config: GushiStrategyConfig): boolean {
-  return (
-    ctx.prevClose < ctx.prevMA60 &&
-    ctx.prevHigh <= ctx.prevMA60 * (1 + config.reclaimBuffer) &&
-    ctx.currentPrice < ctx.prevClose &&
-    ctx.currentPrice < ctx.ma60
-  );
+  return GushiRules.checkG7(ctx, GushiConfigAdapter.toRuleConfig(config));
 }
 
-/** G8：价格跌破此前重新站上、但现在正在下降的 MA60。 */
 public static checkG8(ctx: GushiContext, config: GushiStrategyConfig): boolean {
-  return (
-    ctx.prevClose > ctx.prevMA60 * (1 + config.reclaimBuffer) &&
-    ctx.currentPrice < ctx.ma60 &&
-    ctx.ma60 < ctx.prevMA60
-  );
+  return GushiRules.checkG8(ctx, GushiConfigAdapter.toRuleConfig(config));
 }
 }
 

@@ -4,7 +4,11 @@
  */
 
 import type { Candle, IndicatorData } from "../../data/types.js";
-import type { StrategyConfig } from "../../config/strategy.config.js";
+import {
+  StrategyConfigValidator,
+  type StrategyConfig,
+} from "../../config/strategy.config.js";
+import { calculatePreviousVolumeMA } from "../../indicators/volume.js";
 import type {
   StrategyContext,
   CandleContext,
@@ -15,7 +19,6 @@ import type {
   MarketContext,
   StrategyConfigContext,
 } from "./strategy-types.js";
-import { IndicatorEngine } from "../../indicators/core/indicator-engine.js";
 import type { IndicatorResult } from "../../indicators/core/indicator-types.js";
 
 /**
@@ -94,6 +97,10 @@ export class StrategyContextBuilder {
     position: PositionContext["current"],
     config: StrategyConfig,
   ): StrategyContext | null {
+    // 量能确认要读 config.volumeMA/volumeMultiplier，先校验配置：
+    // 非法取值明确抛错，与主路径 calculateIndicators 同口径，
+    // 不再静默算出恒 false 的量能确认（B 档 9）。
+    StrategyConfigValidator.validateStrategyConfig(config);
     if (index < 0 || index >= candles.length) {
       return null;
     }
@@ -101,7 +108,7 @@ export class StrategyContextBuilder {
     const currentCandle = candles[index];
     if (!currentCandle) return null;
     const candleContext = this.buildCandleContext(candles, index);
-    const indicatorContext = this.buildIndicatorContextFromEngine(indicatorResults, index);
+    const indicatorContext = this.buildIndicatorContextFromEngine(indicatorResults, index, candles, config);
     const positionContext = this.buildPositionContext(position);
     const configContext = this.buildConfigContext(config);
 
@@ -174,6 +181,8 @@ export class StrategyContextBuilder {
   private buildIndicatorContextFromEngine(
     results: Map<string, IndicatorResult>,
     index: number,
+    candles: Candle[],
+    config: StrategyConfig,
   ): IndicatorContext {
     // 七个指标结果先各取一次引用，循环内直接读值：不再每行建闭包、
     // 反复 Map 查找，也不用展开求最大长度（结果多时展开会爆栈）。
@@ -190,6 +199,21 @@ export class StrategyContextBuilder {
     }
     const length = results.size > 0 ? Math.min(index + 1, maxLength) : 0;
 
+    // 量能确认补真实计算（B 档 9）：与主路径 calculateIndicators
+    // 完全同口径——此前 volumeMA 根均量（不含当前根）×
+    // volumeMultiplier，当前量严格大于才确认；均量不足整窗为
+    // NaN、确认 false。旧版恒 false，经此路径的葛氏插件 BUY
+    // 永远被「Volume not confirmed」拦下。逐根顺序求和与主路径
+    // 同一函数，结果逐位一致，不用滚动和避免浮点漂移。
+    const volumes = candles.map((candle) => candle.volume);
+    const volumeConfirmAt = (i: number): boolean => {
+      const volumeAverage = calculatePreviousVolumeMA(volumes, i, config.volumeMA);
+      return (
+        Number.isFinite(volumeAverage) &&
+        candles[i]!.volume > volumeAverage * config.volumeMultiplier
+      );
+    };
+
     const history: IndicatorValues[] = new Array(length);
     for (let i = 0; i < length; i++) {
       history[i] = {
@@ -200,7 +224,7 @@ export class StrategyContextBuilder {
         support: supportResult?.values[i]?.main ?? NaN,
         resistance: resistanceResult?.values[i]?.main ?? NaN,
         bias60: bias60Result?.values[i]?.main ?? NaN,
-        volumeConfirm: false, // 需要额外的成交量确认逻辑
+        volumeConfirm: volumeConfirmAt(i),
       };
     }
 
@@ -213,7 +237,9 @@ export class StrategyContextBuilder {
         support: NaN,
         resistance: NaN,
         bias60: NaN,
-        volumeConfirm: false,
+        // 指标结果不足时其余字段 NaN、评估照样 HOLD，但量能确认
+        // 本身可算就不写假值。
+        volumeConfirm: volumeConfirmAt(index),
       },
       history,
     };

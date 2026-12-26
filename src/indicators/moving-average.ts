@@ -28,9 +28,15 @@ public static calculateMA(values: number[], period: number): number[] {
   return result;
 }
 
-/** 返回价格相对于移动平均线的百分比距离。 */
+/**
+ * 返回价格相对于移动平均线的百分比距离。
+ * B 档 7：MA≤0 或 NaN（预热/坏数据）时返回 NaN，不再用 0 掩盖——
+ * 0 会被 G4/G5 误读为「不超卖/不超涨」且能通过上下文有限性检查；
+ * NaN 会被 GushiContextBuilder 的有限性检查整根拦下。正常正价格
+ * 数据 MA 恒为正，信号零变化。
+ */
 public static calculateBias(price: number, ma: number): number {
-  return ma > 0 ? price / ma - 1 : 0;
+  return ma > 0 ? price / ma - 1 : NaN;
 }
 }
 

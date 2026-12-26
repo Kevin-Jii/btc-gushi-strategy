@@ -22,7 +22,7 @@ export class MacdKdjStrategy extends BaseStrategy {
     const snapshot = evaluateMacdKdj(candles, this.config);
     if (!snapshot) return createHoldSignal(metadata.id, "指标预热不足，需要 MACD/KDJ/ATR 历史数据");
     if (shouldBuy(snapshot, this.config)) return { signalId: `${metadata.id}-${context.candles.current.timestamp}`, strategyId: metadata.id, strategyVersion: metadata.version, timestamp: context.candles.current.timestamp, action: "BUY", strength: Math.min(snapshot.score / 10, 1), reason: `MACD 动能增强 + KDJ 回调金叉 + EMA20 + 成交量确认（${snapshot.score}/10）`, rule: "MACD_KDJ_BUY", barIndex: context.candles.index, price: context.candles.current.close, metadata: { snapshot } };
-    if (shouldSell(snapshot)) return { signalId: `${metadata.id}-${context.candles.current.timestamp}`, strategyId: metadata.id, strategyVersion: metadata.version, timestamp: context.candles.current.timestamp, action: "SELL", strength: 0.8, reason: "MACD 动能衰竭并跌破 EMA20 环境", rule: "MACD_MOMENTUM_EXIT", barIndex: context.candles.index, price: context.candles.current.close, metadata: { snapshot } };
+    if (shouldSell(snapshot)) return { signalId: `${metadata.id}-${context.candles.current.timestamp}`, strategyId: metadata.id, strategyVersion: metadata.version, timestamp: context.candles.current.timestamp, action: "SELL", strength: 0.8, reason: "MACD 死叉且柱收缩（动能衰竭）", rule: "MACD_MOMENTUM_EXIT", barIndex: context.candles.index, price: context.candles.current.close, metadata: { snapshot } };
     return createHoldSignal(metadata.id, `等待 MACD/KDJ 共振（当前评分 ${snapshot.score}/10）`);
   }
   public getConfig(): MacdKdjStrategyConfig { return { ...this.config }; }

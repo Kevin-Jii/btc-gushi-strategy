@@ -4,7 +4,7 @@
  */
 import fs from "node:fs";
 import { parse } from "csv-parse/sync";
-import type { StrategyConfig } from "../config/strategy.config.js";
+import { StrategyConfigValidator, type StrategyConfig } from "../config/strategy.config.js";
 import { calculateBias, calculateMA } from "../indicators/moving-average.js";
 import {
   calculatePreviousExtreme,
@@ -59,6 +59,8 @@ public static loadCandlesFromCsvContent(content: string): Candle[] {
 
 /** 一次性计算全部指标，并保持不使用未来数据的规则。 */
 public static calculateIndicators(candles: Candle[], config: StrategyConfig): IndicatorData[] {
+  // 参数层校验：回测/全量计算入口同样拦截非法周期与阈值。
+  StrategyConfigValidator.validateStrategyConfig(config);
   const closes = candles.map((candle) => candle.close);
   const volumes = candles.map((candle) => candle.volume);
   const lows = candles.map((candle) => candle.low);
