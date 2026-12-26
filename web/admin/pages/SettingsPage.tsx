@@ -16,6 +16,7 @@ import type { DashboardState, GlobalTradingSettings, StrategyDirectionMode } fro
 import { ApiClient } from "../services/ApiClient.js";
 import { GlassCard } from "../components/GlassCard.js";
 import { SettingToggle } from "../components/SettingToggle.js";
+import { DashboardStateDefaults } from "../services/DashboardStateDefaults.js";
 
 interface SettingsPageProps {
   state: DashboardState;
@@ -234,8 +235,9 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
 
   public render(): ReactElement {
     const { state } = this.props;
-    const settings = state.settings;
-    const runtime = state.settingsRuntime;
+    // 空值防御：首屏空状态/旧后端缺数学字段时补默认值占位，不整页崩溃。
+    const settings = DashboardStateDefaults.settings(state.settings);
+    const runtime = DashboardStateDefaults.settingsRuntime(state.settingsRuntime, state.interval);
     const busy = this.state.savingKey !== null;
     const updatedText = settings.updatedAt > 0
       ? new Date(settings.updatedAt).toLocaleString("zh-CN", { hour12: false })
@@ -328,7 +330,7 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
           </div>
         </GlassCard>
 
-        <GlassCard title="数学风控（第一批，默认关闭）">
+        <GlassCard title="数学风控与信号层（默认关闭）">
           <div className="small muted">
             只管策略入场定仓/预检，不拦止损与手动交易；降仓与拦截都写运行日志。
             ETH 三周期验收结论见 docs/数学方法第一批验收.md：GARCH 三周期回撤与 Calmar 全改善但未达 10 个百分点硬线，
@@ -354,9 +356,9 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
             <div className="setting-row" key={item.strategyId}>
               <div className="setting-text">
                 <div className="setting-label">
-                  {item.strategyId === "gushi-ma" ? "葛氏" : "MACD+KDJ"} Kelly 读数
+                  {item.strategyId === "gushi-ma" ? "葛氏" : item.strategyId === "ou-mean-reversion" ? "OU 均值回归" : "MACD+KDJ"} Kelly 读数
                   <span className="badge">
-                    {item.halfKellyCapPct === null ? "不约束" : `上限 ${item.halfKellyCapPct.toFixed(1)}%`}
+                    {typeof item.halfKellyCapPct !== "number" || !Number.isFinite(item.halfKellyCapPct) ? "不约束" : `上限 ${item.halfKellyCapPct.toFixed(1)}%`}
                   </span>
                 </div>
                 <div className="small muted">{item.note}</div>
@@ -371,6 +373,30 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
             onChange={this.toggle("varEnabled", "VaR/CVaR 事前限额")}
           />
           {MATH_FIELDS.slice(2).map((field) => this.renderMathNumber(field, settings))}
+          <div className="setting-row">
+            <div className="setting-text">
+              <div className="setting-label">
+                EVT 尾部风险（只展示不拦截）
+                <span className="badge">
+                  {runtime.mathRisk.evt === null ? "样本不足" : `99.9% 单根损失约 ${runtime.mathRisk.evt.var999Pct.toFixed(1)}%`}
+                </span>
+              </div>
+              <div className="small muted">
+                {runtime.mathRisk.evt === null
+                  ? "当前 K 线样本不足以拟合广义帕累托尾部，暂不展示假数字。"
+                  : `广义帕累托外推（${runtime.mathRisk.interval}，样本 ${runtime.mathRisk.evt.samples} 根、超阈值 ${runtime.mathRisk.evt.exceedances} 根、ξ=${runtime.mathRisk.evt.shapeXi.toFixed(2)}）：99% VaR ${runtime.mathRisk.evt.var99Pct.toFixed(1)}%、99.9% CVaR ${runtime.mathRisk.evt.cvar999Pct.toFixed(1)}%，样本内最大单根损失 ${runtime.mathRisk.evt.maxObservedLossPct.toFixed(1)}%。只作压力参考，不拦截下单。`}
+              </div>
+            </div>
+          </div>
+          <div className="setting-row">
+            <div className="setting-text">
+              <div className="setting-label">卡尔曼信号平滑（实例级开关）</div>
+              <div className="small muted">
+                数学模型是独立预处理层、不绑定某个策略：平滑开关在每条策略实例的编辑表单里勾选（葛氏/MACD+KDJ/OU 通用，默认关），
+                只平滑该实例的信号输入，规则/成交价/止损不变。先在历史回测弹窗勾选对比，达线再开实盘。
+              </div>
+            </div>
+          </div>
         </GlassCard>
       </div>
     );

@@ -599,3 +599,29 @@ tr:last-child td { border-bottom: none; }
   .backtest-summary > div:nth-child(-n+3) { border-top: 1px solid var(--divider); }
   .backtest-summary > div:nth-child(-n+2) { border-top: none; }
 }
+
+/* 数据模型 tab（math-models/MathModelsPanel）：模型卡网格 + 指标行。
+   专业终端口径：高密度、1px 分隔、数字等宽右对齐、颜色只表语义；
+   卡片用面板玻璃层，嵌在底部 tab 玻璃卡内不再叠强阴影。 */
+.mm-panel { display: grid; gap: 6px; padding: 8px 0 4px; min-width: 0; }
+.mm-note { margin: 0; font-size: 12px; color: var(--text-3); }
+.mm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 6px; min-width: 0; }
+.mm-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+  box-shadow: var(--glass-highlight); padding: 10px 12px; min-width: 0;
+}
+.mm-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.mm-card-head h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.mm-rows { margin: 0; display: grid; }
+.mm-row {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  padding: 5px 0; border-bottom: 1px solid var(--divider); font-size: 13px;
+}
+.mm-row:last-child { border-bottom: none; }
+.mm-row dt { color: var(--text-2); min-width: 0; }
+.mm-row dt small { display: block; font-size: 12px; color: var(--text-3); }
+.mm-row dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mm-row dd.warn { color: var(--warn); }
+.mm-reason { font-size: 12px; color: var(--text-3); padding: 4px 0 2px; line-height: 1.5; }
+.mm-kelly + .mm-kelly { border-top: 1px solid var(--divider); }
+.mm-wide { overflow-x: auto; }

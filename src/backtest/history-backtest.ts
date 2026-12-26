@@ -25,9 +25,9 @@ import { defaultMacdKdjConfig } from "../strategies/macd-kdj/macd-kdj-config.js"
 import type { StrategyInstance } from "../strategies/strategy-instance.js";
 import { PerformanceCalculator } from "./performance.js";
 import {
-  BacktestMetrics, EntrySizer, KellySizer,
-  type BacktestRiskMetrics, type KellyEstimate, type MathRiskSettings,
-} from "../risk/math-risk.js";
+  BacktestMetrics, EntrySizer, EvtTailRisk, KellySizer,
+  type BacktestRiskMetrics, type EvtEstimate, type KellyEstimate, type MathRiskSettings,
+} from "../math-models/index.js";
 
 /** 回测可调参数：初始资金与交易成本；仓位/杠杆/止损不在这里，取实例参数。 */
 export interface HistoryBacktestOptions {
@@ -50,6 +50,12 @@ export interface HistoryBacktestOptions {
    * Kelly 用回测内已完成交易滚动计算（只用信号根之前已平仓的样本）。
    */
   mathRisk?: Partial<MathRiskSettings>;
+  /**
+   * 卡尔曼信号平滑（数学模型预处理层，策略无关）：开=本实例信号输入先经
+   * 卡尔曼平滑再喂策略（葛氏/MACD+KDJ/OU 通用），成交/止损仍用真实价；
+   * 默认关，与加本功能前结果完全一致。用于回测对比 MA 口径，不改葛氏规则。
+   */
+  kalmanFilter?: boolean;
 }
 
 /** 一笔已平仓模拟交易。returnPct 为净盈亏 / 保证金。 */
@@ -106,6 +112,12 @@ export interface HistoryBacktestResult {
     leverage: number;
     stopLossPct: number;
     trailingStopPct: number;
+    ouLookbackBars: number;
+    ouEntryZ: number;
+    ouExitZ: number;
+    ouMaxHalfLifeBars: number;
+    /** 实例的卡尔曼信号平滑开关（回测弹窗可临时覆盖，见 summary.kalmanFilter）。 */
+    kalmanSmoothing: boolean;
   };
   source: "okx" | "csv";
   /** 本次回测实际使用的 K 线周期；与 instance.interval（实盘周期）可不同。 */
@@ -148,6 +160,10 @@ export interface HistoryBacktestResult {
     kellyBlockedSignals: number;
     /** 被 GARCH 降仓的入场次数。 */
     garchScaledEntries: number;
+    /** EVT 尾部风险（全回测段估计，只展示不拦截）；样本不足为 null。 */
+    evt: EvtEstimate | null;
+    /** 本次回测是否启用卡尔曼信号平滑（对本实例策略类型生效）。 */
+    kalmanFilter: boolean;
   };
   openPosition: HistoryBacktestOpenPosition | null;
   /** 最后一根已收盘 K 线的结论：现在严格按策略有没有可下单信号。 */
@@ -334,6 +350,9 @@ export class HistoryBacktestEngine {
       trailingStopPct: instance.trailingStopPct,
     });
     const evaluator = new LiveStrategyEvaluator(config);
+    // 卡尔曼信号平滑：回测开始前按本实例类型定版开关，逐根同口径；
+    // 默认关不改变原结果。预处理层策略无关，三种类型都可开。
+    if (options.kalmanFilter) evaluator.setKalmanSmoothing(instance.type, true);
     const riskManager = new RiskManager();
 
     let cash = initialCapital;
@@ -480,10 +499,18 @@ export class HistoryBacktestEngine {
 
       // 3) 收盘评估：只喂到本根为止的历史，信号排队下一根开盘执行。
       // 葛氏增量评估不读历史数组（传原数组引用即可，避免 1h 长数据逐根拷贝）；
-      // MACD+KDJ 需要截至本根的历史，必须切片防未来数据。
+      // MACD+KDJ/OU 需要截至本根的历史，必须切片防未来数据。
       const evaluation = evaluator.process(
         instance.type, candle,
-        instance.type === "macd-kdj-momentum" ? candles.slice(0, index + 1) : candles,
+        instance.type === "gushi-ma" ? candles
+          : instance.type === "ou-mean-reversion" ? candles.slice(Math.max(0, index + 1 - 600), index + 1)
+          : candles.slice(0, index + 1),
+        {
+          lookbackBars: instance.ouLookbackBars,
+          entryZ: instance.ouEntryZ,
+          exitZ: instance.ouExitZ,
+          maxHalfLifeBars: instance.ouMaxHalfLifeBars,
+        },
       );
       if (instance.type === "macd-kdj-momentum") {
         previousAtr = evaluator.latestMacdKdj?.atr ?? previousAtr;
@@ -523,7 +550,9 @@ export class HistoryBacktestEngine {
           signals.push({
             timestamp: candle.timestamp, side: "BUY", signal: buy,
             action: "ignored", executed: false,
-            reason: latestTrendFilter === false ? "趋势过滤未通过，未买入" : "入场条件未全部满足，未买入",
+            reason: latestTrendFilter === false
+              ? (instance.type === "ou-mean-reversion" ? "OU 半衰期过滤未通过（非均值回归行情），未买入" : "趋势过滤未通过，未买入")
+              : "入场条件未全部满足，未买入",
             price: candle.close,
           });
         } else if (!riskManager.canEnter(index, config.cooldownBars)) {
@@ -631,7 +660,7 @@ export class HistoryBacktestEngine {
           : {
               canOrder: false, action: "none", signal: latestBuy ?? latestSell,
               reason: latestBuy
-                ? `未买入：最后一根只有买入形态 ${latestBuy}，但入场条件未全部满足（${latestTrendFilter === false ? "趋势过滤未通过" : "量能/冷却等条件未满足"}），严格按策略不可下单`
+                ? `未买入：最后一根只有买入形态 ${latestBuy}，但入场条件未全部满足（${latestTrendFilter === false ? (instance.type === "ou-mean-reversion" ? "OU 半衰期过滤未通过" : "趋势过滤未通过") : "量能/冷却等条件未满足"}），严格按策略不可下单`
                 : "未买入：最后一根已收盘 K 线无入场信号，严格按策略不可下单，继续等待",
               at: lastCandle.timestamp, price: lastCandle.close,
             };
@@ -644,6 +673,9 @@ export class HistoryBacktestEngine {
     }
     if (instance.type === "macd-kdj-momentum") {
       warnings.push("MACD+KDJ 止损与实盘一致走 ATR 口径，实例的固定/移动止损百分比不生效；仓位比例与杠杆生效");
+    }
+    if (instance.type === "ou-mean-reversion") {
+      warnings.push(`OU 均值回归逆势入场（窗口 ${instance.ouLookbackBars} 根、z 穿越 −${instance.ouEntryZ}σ 入场、回归 −${instance.ouExitZ}σ 离场、半衰期上限 ${instance.ouMaxHalfLifeBars} 根），单边行情靠实例硬止损兜底`);
     }
     if (instance.leverage > 1) {
       warnings.push("杠杆回测未计资金费率与维持保证金，爆仓价为近似值，实际强平可能更早");
@@ -660,6 +692,11 @@ export class HistoryBacktestEngine {
         leverage: instance.leverage,
         stopLossPct: instance.stopLossPct,
         trailingStopPct: instance.trailingStopPct,
+        ouLookbackBars: instance.ouLookbackBars,
+        ouEntryZ: instance.ouEntryZ,
+        ouExitZ: instance.ouExitZ,
+        ouMaxHalfLifeBars: instance.ouMaxHalfLifeBars,
+        kalmanSmoothing: instance.kalmanSmoothing,
       },
       source,
       interval: backtestInterval,
@@ -700,6 +737,8 @@ export class HistoryBacktestEngine {
         varBlockedSignals,
         kellyBlockedSignals,
         garchScaledEntries,
+        evt: EvtTailRisk.estimate(allCloses, 5000),
+        kalmanFilter: options.kalmanFilter === true,
       },
       openPosition,
       latest,
@@ -717,6 +756,10 @@ export class HistoryBacktestEngine {
         mathRisk.garchEnabled || mathRisk.kellyEnabled || mathRisk.varEnabled
           ? `数学风控已在回测内启用（GARCH ${mathRisk.garchEnabled ? `开·目标波动 ${mathRisk.garchTargetVolPct}%/回看 ${mathRisk.garchLookbackBars} 根` : "关"}；Kelly ${mathRisk.kellyEnabled ? "开·半 Kelly 上限、样本<30 不约束" : "关"}；VaR ${mathRisk.varEnabled ? `开·99% 历史模拟/限额 ${mathRisk.varLimitPct}% 权益/回看 ${mathRisk.varLookbackBars} 根` : "关"}），定仓/预检与实盘同一函数，拦截与降仓原因见信号明细`
           : "数学风控（GARCH/Kelly/VaR）本次回测未启用，仓位为实例固定比例；勾选后可与实盘同口径对比",
+        options.kalmanFilter
+          ? "卡尔曼信号平滑已开启（数学模型预处理层，策略无关）：本实例信号输入经局部线性趋势卡尔曼平滑，成交与止损仍用真实价格；与关闭时对比看假突破与回撤变化"
+          : "卡尔曼信号平滑未开启：信号输入为原始 K 线（策略实例表单/回测弹窗可开，默认关）",
+        "EVT 尾部风险为广义帕累托外推的 99.9% 单根损失量级，只展示不拦截；与历史最大单根损失对照看合理性",
         "回测只模拟，不会下真实单；全局设置开关与 AI 审核不在回测内，实盘下单仍受其约束",
       ],
       warnings,

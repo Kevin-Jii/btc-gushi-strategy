@@ -169,6 +169,12 @@ export class PostgresRepository implements TradingPersistence {
         leverage: Number(row.leverage),
         stopLossPct: PostgresRepository.finiteNumber(row.stop_loss_pct),
         trailingStopPct: PostgresRepository.finiteNumber(row.trailing_stop_pct),
+        // OU 参数与卡尔曼平滑开关：旧表无此列时为 undefined，模型回退默认值（平滑关）。
+        ouLookbackBars: row.ou_lookback_bars == null ? undefined : Number(row.ou_lookback_bars),
+        ouEntryZ: row.ou_entry_z == null ? undefined : PostgresRepository.finiteNumber(row.ou_entry_z),
+        ouExitZ: row.ou_exit_z == null ? undefined : PostgresRepository.finiteNumber(row.ou_exit_z),
+        ouMaxHalfLifeBars: row.ou_max_half_life_bars == null ? undefined : Number(row.ou_max_half_life_bars),
+        kalmanSmoothing: row.kalman_smoothing === true,
         builtin: row.builtin,
         createdAt: new Date(row.created_at).getTime(),
         updatedAt: new Date(row.updated_at).getTime(),
@@ -182,8 +188,9 @@ export class PostgresRepository implements TradingPersistence {
       `INSERT INTO strategy_instances (
         id, name, strategy_type, symbol, candle_interval, enabled,
         position_fraction, leverage, stop_loss_pct, trailing_stop_pct,
-        builtin, created_at, updated_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+        ou_lookback_bars, ou_entry_z, ou_exit_z, ou_max_half_life_bars,
+        kalman_smoothing, builtin, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
       ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name,
         strategy_type = EXCLUDED.strategy_type,
@@ -194,11 +201,17 @@ export class PostgresRepository implements TradingPersistence {
         leverage = EXCLUDED.leverage,
         stop_loss_pct = EXCLUDED.stop_loss_pct,
         trailing_stop_pct = EXCLUDED.trailing_stop_pct,
+        ou_lookback_bars = EXCLUDED.ou_lookback_bars,
+        ou_entry_z = EXCLUDED.ou_entry_z,
+        ou_exit_z = EXCLUDED.ou_exit_z,
+        ou_max_half_life_bars = EXCLUDED.ou_max_half_life_bars,
+        kalman_smoothing = EXCLUDED.kalman_smoothing,
         builtin = EXCLUDED.builtin,
         updated_at = EXCLUDED.updated_at`,
       [instance.id, instance.name, instance.type, instance.symbol, instance.interval, instance.enabled,
         instance.positionFraction, instance.leverage, instance.stopLossPct, instance.trailingStopPct,
-        instance.builtin, new Date(instance.createdAt), new Date(instance.updatedAt)],
+        instance.ouLookbackBars, instance.ouEntryZ, instance.ouExitZ, instance.ouMaxHalfLifeBars,
+        instance.kalmanSmoothing, instance.builtin, new Date(instance.createdAt), new Date(instance.updatedAt)],
     );
   }
 

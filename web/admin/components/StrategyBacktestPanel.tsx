@@ -11,6 +11,7 @@ import type { ReactElement } from "react";
 import type { GlobalTradingSettings, StrategyInstanceView } from "../../../src/dashboard/dashboard-types.js";
 import type { ApiClient, StrategyBacktestResult } from "../services/ApiClient.js";
 import { FormatService } from "../services/FormatService.js";
+import { DashboardStateDefaults } from "../services/DashboardStateDefaults.js";
 
 interface StrategyBacktestPanelProps {
   api: ApiClient;
@@ -40,6 +41,8 @@ interface StrategyBacktestPanelState {
   mathGarch: boolean;
   mathKelly: boolean;
   mathVar: boolean;
+  /** 卡尔曼信号平滑勾选（策略无关预处理）：初始跟随该实例开关，只影响本次回测。 */
+  kalmanFilter: boolean;
   running: boolean;
   error: string | null;
   result: StrategyBacktestResult | null;
@@ -48,6 +51,7 @@ interface StrategyBacktestPanelState {
 const TYPE_NAMES: Record<StrategyInstanceView["type"], string> = {
   "gushi-ma": "葛氏",
   "macd-kdj-momentum": "MACD+KDJ",
+  "ou-mean-reversion": "OU 均值回归",
 };
 
 /**
@@ -83,9 +87,10 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
     this.state = {
       ...this.state,
       interval: props.instance.interval,
-      mathGarch: props.settings.garchEnabled,
-      mathKelly: props.settings.kellyEnabled,
-      mathVar: props.settings.varEnabled,
+      mathGarch: props.settings?.garchEnabled === true,
+      mathKelly: props.settings?.kellyEnabled === true,
+      mathVar: props.settings?.varEnabled === true,
+      kalmanFilter: props.instance.kalmanSmoothing === true,
     };
   }
 
@@ -104,6 +109,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
     mathGarch: false,
     mathKelly: false,
     mathVar: false,
+    kalmanFilter: false,
     running: false,
     error: null,
     result: null,
@@ -172,6 +178,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
         slippageRate: Number(s.slippagePercent) / 100,
         trialCount: Number(s.trialCount),
         mathRisk: { garchEnabled: s.mathGarch, kellyEnabled: s.mathKelly, varEnabled: s.mathVar },
+        kalmanFilter: s.kalmanFilter,
       });
       this.setState({ result });
     } catch (error) {
@@ -183,7 +190,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
 
   /** 权益曲线简单折线：归一化到 viewBox，涨绿跌红按总盈亏着色。 */
   private equityChart(result: StrategyBacktestResult): ReactElement {
-    const points = result.equity;
+    const points = result.equity ?? [];
     if (points.length < 2) return <div className="empty">权益数据不足</div>;
     const values = points.map((point) => point.equity);
     const min = Math.min(...values);
@@ -228,6 +235,10 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
     const s = this.state;
     const instance = this.props.instance;
     const result = s.result;
+    // 空值防御：旧后端回测结果缺 metrics/kelly/evt 时显示占位，不整弹窗崩溃。
+    const metrics = result?.summary?.metrics ?? null;
+    const kellySummary = result?.summary?.kelly ?? null;
+    const evtSummary = result?.summary?.evt ?? null;
     // 实例实盘周期不在常规选项内时（5m/15m）补到最前，默认选中值永远可选。
     const intervalOptions = BACKTEST_INTERVAL_OPTIONS.some((item) => item.value === instance.interval)
       ? BACKTEST_INTERVAL_OPTIONS
@@ -325,7 +336,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
               <div className="row" style={{ gap: 12, flexWrap: "wrap" }}>
                 <label className="small">
                   <input type="checkbox" checked={s.mathGarch} onChange={(e) => this.setState({ mathGarch: e.target.checked })} />
-                  {" "}GARCH 降仓（目标 {this.props.settings.garchTargetVolPct}%）
+                  {" "}GARCH 降仓（目标 {DashboardStateDefaults.settings(this.props.settings).garchTargetVolPct}%）
                 </label>
                 <label className="small">
                   <input type="checkbox" checked={s.mathKelly} onChange={(e) => this.setState({ mathKelly: e.target.checked })} />
@@ -333,7 +344,11 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
                 </label>
                 <label className="small">
                   <input type="checkbox" checked={s.mathVar} onChange={(e) => this.setState({ mathVar: e.target.checked })} />
-                  {" "}VaR 预检（限额 {this.props.settings.varLimitPct}% 权益）
+                  {" "}VaR 预检（限额 {DashboardStateDefaults.settings(this.props.settings).varLimitPct}% 权益）
+                </label>
+                <label className="small">
+                  <input type="checkbox" checked={s.kalmanFilter} onChange={(e) => this.setState({ kalmanFilter: e.target.checked })} />
+                  {" "}卡尔曼信号平滑（预处理层，只平滑信号输入）
                 </label>
               </div>
             </div>
@@ -366,12 +381,13 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
               </div>
 
               <div className="backtest-summary">
-                <div><span>夏普（年化）</span><strong>{result.summary.metrics.sharpeRatio.toFixed(2)}</strong><small>无风险利率 0；信息比率 {result.summary.metrics.informationRatio.toFixed(2)}（基准买入持有 {result.summary.metrics.benchmarkReturnPct.toFixed(1)}%）</small></div>
-                <div><span>Calmar / 年化收益</span><strong>{result.summary.metrics.calmarRatio.toFixed(2)}</strong><small>年化 {result.summary.metrics.annualizedReturnPct.toFixed(1)}% ÷ 最大回撤 {Math.abs(result.summary.maxDrawdownPct).toFixed(1)}%</small></div>
-                <div><span>最长水下期</span><strong>{result.summary.metrics.maxUnderwaterDays.toFixed(0)} 天</strong><small>{result.summary.metrics.maxUnderwaterBars} 根 {result.interval} K 线未创新高</small></div>
-                <div><span>Deflated Sharpe（尝试 {result.summary.metrics.trialCount} 次）</span><strong className={result.summary.metrics.deflatedSharpePct > 95 ? "up" : result.summary.metrics.deflatedSharpePct >= 50 ? "" : "down"}>{result.summary.metrics.deflatedSharpePct.toFixed(1)}% · {result.summary.metrics.deflatedSharpeVerdict}</strong><small>&gt;95% 可信 / 50%~95% 存疑 / &lt;50% 疑似过拟合</small></div>
-                <div><span>Kelly 建议（事后）</span><strong>{result.summary.kelly.halfKellyCapFraction === null ? "不约束" : `半 Kelly 上限 ${(result.summary.kelly.halfKellyCapFraction * 100).toFixed(1)}%`}</strong><small>{result.summary.kelly.note}</small></div>
-                <div><span>数学风控动作</span><strong>GARCH 降仓 {result.summary.garchScaledEntries} 次</strong><small>Kelly 拦截 {result.summary.kellyBlockedSignals} · VaR 拦截 {result.summary.varBlockedSignals}（原因见信号明细）</small></div>
+                <div><span>夏普（年化）</span><strong>{metrics ? metrics.sharpeRatio.toFixed(2) : "--"}</strong><small>{metrics ? `无风险利率 0；信息比率 ${metrics.informationRatio.toFixed(2)}（基准买入持有 ${metrics.benchmarkReturnPct.toFixed(1)}%）` : "旧后端未返回评价指标，重启后端后重跑"}</small></div>
+                <div><span>Calmar / 年化收益</span><strong>{metrics ? metrics.calmarRatio.toFixed(2) : "--"}</strong><small>{metrics ? `年化 ${metrics.annualizedReturnPct.toFixed(1)}% ÷ 最大回撤 ${Math.abs(result.summary.maxDrawdownPct).toFixed(1)}%` : "暂无"}</small></div>
+                <div><span>最长水下期</span><strong>{metrics ? `${metrics.maxUnderwaterDays.toFixed(0)} 天` : "--"}</strong><small>{metrics ? `${metrics.maxUnderwaterBars} 根 ${result.interval} K 线未创新高` : "暂无"}</small></div>
+                <div><span>Deflated Sharpe（尝试 {metrics?.trialCount ?? "--"} 次）</span><strong className={metrics && metrics.deflatedSharpePct > 95 ? "up" : metrics && metrics.deflatedSharpePct >= 50 ? "" : "down"}>{metrics ? `${metrics.deflatedSharpePct.toFixed(1)}% · ${metrics.deflatedSharpeVerdict}` : "--"}</strong><small>&gt;95% 可信 / 50%~95% 存疑 / &lt;50% 疑似过拟合</small></div>
+                <div><span>Kelly 建议（事后）</span><strong>{!kellySummary || kellySummary.halfKellyCapFraction === null ? "不约束" : `半 Kelly 上限 ${(kellySummary.halfKellyCapFraction * 100).toFixed(1)}%`}</strong><small>{kellySummary?.note ?? "暂无 Kelly 读数"}</small></div>
+                <div><span>数学风控动作</span><strong>GARCH 降仓 {result.summary.garchScaledEntries} 次</strong><small>Kelly 拦截 {result.summary.kellyBlockedSignals} · VaR 拦截 {result.summary.varBlockedSignals}（原因见信号明细）{result.summary.kalmanFilter ? " · 卡尔曼信号平滑开" : ""}</small></div>
+                <div><span>EVT 尾部风险（只展示）</span><strong>{evtSummary === null ? "样本不足" : `99.9% 单根损失约 ${evtSummary.var999Pct.toFixed(1)}%`}</strong><small>{evtSummary === null ? "样本不足以拟合尾部，不展示假数字" : `GPD 外推 ξ=${evtSummary.shapeXi.toFixed(2)} · 99% VaR ${evtSummary.var99Pct.toFixed(1)}% · 历史最大单根损失 ${evtSummary.maxObservedLossPct.toFixed(1)}%`}</small></div>
               </div>
 
               {result.openPosition && (
@@ -387,8 +403,8 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
               </div>
 
               <div>
-                <div className="small muted">交易明细（{result.trades.length} 笔）</div>
-                {result.trades.length === 0
+                <div className="small muted">交易明细（{(result.trades ?? []).length} 笔）</div>
+                {(result.trades ?? []).length === 0
                   ? <div className="empty">这段历史里策略没有完成任何一笔交易</div>
                   : (
                     <div className="table-wrap backtest-table-wrap">
@@ -401,7 +417,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
                           </tr>
                         </thead>
                         <tbody>
-                          {result.trades.map((trade, index) => (
+                          {(result.trades ?? []).map((trade, index) => (
                             <tr key={`${trade.entryTimestamp}-${index}`}>
                               <td className="align-left">{this.timeText(trade.entryTimestamp)}</td>
                               <td className="align-left">{this.timeText(trade.exitTimestamp)}</td>
@@ -421,8 +437,8 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
               </div>
 
               <div>
-                <div className="small muted">形态信号明细（最近 {Math.min(result.signals.length, 100)} 条，共 {result.signals.length} 条；未入场/未平仓表示没有下单）</div>
-                {result.signals.length === 0
+                <div className="small muted">形态信号明细（最近 {Math.min((result.signals ?? []).length, 100)} 条，共 {(result.signals ?? []).length} 条；未入场/未平仓表示没有下单）</div>
+                {(result.signals ?? []).length === 0
                   ? <div className="empty">这段历史里没有出现买卖信号</div>
                   : (
                     <div className="table-wrap backtest-table-wrap">
@@ -431,7 +447,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
                           <tr><th className="align-left">时间</th><th className="align-left">形态方向</th><th className="align-left">形态信号</th><th className="align-left">执行状态</th><th>收盘价</th><th className="align-left">原因</th></tr>
                         </thead>
                         <tbody>
-                          {result.signals.slice(-100).map((signal, index) => {
+                          {(result.signals ?? []).slice(-100).map((signal, index) => {
                             const status = this.signalStatus(signal);
                             const ignored = signal.action === "ignored";
                             return (
@@ -454,8 +470,8 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
               </div>
 
               <div className="small muted backtest-notes">
-                {result.methodology.map((line) => <div key={line}>· {line}</div>)}
-                {result.warnings.map((line) => <div key={line} className="backtest-warning">· {line}</div>)}
+                {(result.methodology ?? []).map((line) => <div key={line}>· {line}</div>)}
+                {(result.warnings ?? []).map((line) => <div key={line} className="backtest-warning">· {line}</div>)}
               </div>
             </div>
           )}

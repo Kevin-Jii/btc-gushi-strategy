@@ -2,8 +2,9 @@
  * 策略实例模型：用户在策略页新增/编辑的「一条可运行策略」。
  *
  * 与策略类型的区别：
- * - 策略类型（type）是算法本身，目前只有葛氏（gushi-ma）与 MACD+KDJ
- *   （macd-kdj-momentum）两种，执行引擎按类型评估信号；
+ * - 策略类型（type）是算法本身：葛氏（gushi-ma）、MACD+KDJ
+ *   （macd-kdj-momentum）与 OU 均值回归（ou-mean-reversion），
+ *   执行引擎按类型评估信号；
  * - 策略实例是算法的一份配置：标的、周期、仓位比例、杠杆与止损参数。
  *   同一类型可以建多条实例（不同标的/周期/参数），但执行引擎同一时刻
  *   只订阅一个标的+周期，所以只有与当前图表标的+周期一致且已启用的
@@ -14,18 +15,21 @@
  */
 
 /** 策略类型：与执行引擎内部 id 保持一致，订单归因也按这个 id 落库。 */
-export type StrategyType = "gushi-ma" | "macd-kdj-momentum";
+export type StrategyType = "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion";
 
 /** 策略类型中文名，前后端共用同一口径。 */
 export const STRATEGY_TYPE_NAMES: Record<StrategyType, string> = {
   "gushi-ma": "葛氏八法则 · MA 趋势",
   "macd-kdj-momentum": "MACD + KDJ 动量策略",
+  "ou-mean-reversion": "OU 均值回归 · 震荡",
 };
 
 /** 葛氏实例允许的周期（与手动交易/自动执行口径一致）。 */
 export const GUSHI_INTERVALS = ["1h", "1d", "1w", "1M"] as const;
 /** MACD+KDJ 实例只允许短周期，引擎对其他周期直接拒绝启用。 */
 export const MACD_KDJ_INTERVALS = ["5m", "15m"] as const;
+/** OU 均值回归允许周期：震荡打法以 4h/1d 为主，含 1h/1w 对照。 */
+export const OU_INTERVALS = ["1h", "4h", "1d", "1w"] as const;
 
 /** 一条策略实例的完整配置（持久化结构）。 */
 export interface StrategyInstance {
@@ -47,6 +51,20 @@ export interface StrategyInstance {
   stopLossPct: number;
   /** 移动止损回撤比例，如 0.08 = 从峰值回撤 8% 平仓。 */
   trailingStopPct: number;
+  /** OU 回望窗口（根，仅 OU 类型生效）：均值/σ/半衰期估计窗口。 */
+  ouLookbackBars: number;
+  /** OU 入场 z 阈值（仅 OU 类型生效）：z 向下穿越 −ouEntryZ 入场。 */
+  ouEntryZ: number;
+  /** OU 出场 z 阈值（仅 OU 类型生效）：z 向上穿越 −ouExitZ 离场。 */
+  ouExitZ: number;
+  /** OU 半衰期上限（根，仅 OU 类型生效）：超过判定非均值回归不入场。 */
+  ouMaxHalfLifeBars: number;
+  /**
+   * 卡尔曼信号平滑（数学模型预处理层，与策略类型解耦）：
+   * 开=本实例的信号输入先经卡尔曼滤波平滑再喂策略（葛氏/MACD+KDJ/OU 通用），
+   * 只平滑信号输入，不改策略规则、成交价与止损价；默认关，关时行为与现状一致。
+   */
+  kalmanSmoothing: boolean;
   /** 内置默认实例不可删除（可编辑/停用），保证原有行为不回退。 */
   builtin: boolean;
   createdAt: number;
@@ -63,12 +81,19 @@ export interface StrategyInstanceInput {
   leverage: number;
   stopLossPct: number;
   trailingStopPct: number;
+  /** OU 参数（非 OU 类型忽略但保留默认值，表单只在 OU 类型展示）。 */
+  ouLookbackBars: number;
+  ouEntryZ: number;
+  ouExitZ: number;
+  ouMaxHalfLifeBars: number;
+  /** 卡尔曼信号平滑开关（全策略类型通用，默认关；旧表单缺失按关处理）。 */
+  kalmanSmoothing: boolean;
 }
 
 /** 实例模型工具：默认值、校验与 id 生成集中在这里，路由层不散写判断。 */
 export class StrategyInstanceModel {
   /**
-   * 首次启动种下的两个默认实例：参数与改造前全局配置完全一致
+   * 首次启动种下的默认实例（葛氏/MACD+KDJ/OU，全部默认停用）：参数与改造前全局配置完全一致
    * （仓位比例/杠杆来自运行配置，止损来自策略配置），行为不回退。
    * 葛氏默认周期取当前运行周期（不在允许集时退到 1d），MACD+KDJ 取 15m。
    */
@@ -94,6 +119,11 @@ export class StrategyInstanceModel {
         leverage: input.leverage,
         stopLossPct: input.stopLossPct,
         trailingStopPct: input.trailingStopPct,
+        ouLookbackBars: 60,
+        ouEntryZ: 2,
+        ouExitZ: 0,
+        ouMaxHalfLifeBars: 30,
+        kalmanSmoothing: false,
         builtin: true,
         createdAt: now,
         updatedAt: now,
@@ -109,6 +139,33 @@ export class StrategyInstanceModel {
         leverage: input.leverage,
         stopLossPct: input.stopLossPct,
         trailingStopPct: input.trailingStopPct,
+        ouLookbackBars: 60,
+        ouEntryZ: 2,
+        ouExitZ: 0,
+        ouMaxHalfLifeBars: 30,
+        kalmanSmoothing: false,
+        builtin: true,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        // OU 默认实例：数学方法第二批新增，默认停用不自动启用；
+        // 仓位/杠杆/止损与其它默认实例同口径便于回测对比，周期取 4h（震荡段多）。
+        id: "ou-mean-reversion",
+        name: "OU 均值回归 · 默认",
+        type: "ou-mean-reversion",
+        symbol: input.symbol,
+        interval: "4h",
+        enabled: false,
+        positionFraction: input.positionFraction,
+        leverage: input.leverage,
+        stopLossPct: input.stopLossPct,
+        trailingStopPct: input.trailingStopPct,
+        ouLookbackBars: 60,
+        ouEntryZ: 2,
+        ouExitZ: 0,
+        ouMaxHalfLifeBars: 30,
+        kalmanSmoothing: false,
         builtin: true,
         createdAt: now,
         updatedAt: now,
@@ -129,14 +186,14 @@ export class StrategyInstanceModel {
     const parsed = (raw ?? {}) as Record<string, unknown>;
     const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
     if (!name || name.length > 40) throw new Error("策略名称必填且不超过 40 个字");
-    const type = parsed.type === "gushi-ma" || parsed.type === "macd-kdj-momentum" ? parsed.type : null;
+    const type = parsed.type === "gushi-ma" || parsed.type === "macd-kdj-momentum" || parsed.type === "ou-mean-reversion" ? parsed.type : null;
     if (!type) throw new Error("策略类型无效");
     const symbol = typeof parsed.symbol === "string" ? parsed.symbol.trim().toUpperCase() : "";
     if (!/^[A-Z0-9]+-[A-Z0-9]+(-SWAP)?$/.test(symbol)) throw new Error("标的格式无效，请从 OKX 币种列表选择");
     const interval = typeof parsed.interval === "string" ? parsed.interval : "";
-    const allowed: readonly string[] = type === "gushi-ma" ? GUSHI_INTERVALS : MACD_KDJ_INTERVALS;
+    const allowed: readonly string[] = type === "gushi-ma" ? GUSHI_INTERVALS : type === "ou-mean-reversion" ? OU_INTERVALS : MACD_KDJ_INTERVALS;
     if (!allowed.includes(interval)) {
-      throw new Error(type === "gushi-ma" ? "葛氏策略只支持 1h / 1d / 1w / 1M 周期" : "MACD + KDJ 策略只支持 5m / 15m 周期");
+      throw new Error(type === "gushi-ma" ? "葛氏策略只支持 1h / 1d / 1w / 1M 周期" : type === "ou-mean-reversion" ? "OU 均值回归只支持 1h / 4h / 1d / 1w 周期" : "MACD + KDJ 策略只支持 5m / 15m 周期");
     }
     const positionFraction = Number(parsed.positionFraction);
     if (!Number.isFinite(positionFraction) || positionFraction <= 0 || positionFraction > 1) {
@@ -148,7 +205,29 @@ export class StrategyInstanceModel {
     if (!Number.isFinite(stopLossPct) || stopLossPct <= 0 || stopLossPct >= 1) throw new Error("固定止损比例必须是 0 到 1 之间，如 0.08 表示 8%");
     const trailingStopPct = Number(parsed.trailingStopPct);
     if (!Number.isFinite(trailingStopPct) || trailingStopPct <= 0 || trailingStopPct >= 1) throw new Error("移动止损比例必须是 0 到 1 之间，如 0.08 表示 8%");
-    return { name, type, symbol, interval, positionFraction, leverage, stopLossPct, trailingStopPct };
+    // OU 参数：旧存储/非 OU 表单可能缺失，缺失回退默认值；填了就严格校验不静默修正。
+    const ouLookbackBars = parsed.ouLookbackBars === undefined ? 60 : Number(parsed.ouLookbackBars);
+    if (!Number.isInteger(ouLookbackBars) || ouLookbackBars < 20 || ouLookbackBars > 500) {
+      throw new Error("OU 回望窗口必须是 20 到 500 之间的整数（根）");
+    }
+    const ouEntryZ = parsed.ouEntryZ === undefined ? 2 : Number(parsed.ouEntryZ);
+    if (!Number.isFinite(ouEntryZ) || ouEntryZ < 0.5 || ouEntryZ > 5) throw new Error("OU 入场 z 阈值必须在 0.5 到 5 之间，如 2 表示偏离均值 2σ 入场");
+    const ouExitZ = parsed.ouExitZ === undefined ? 0 : Number(parsed.ouExitZ);
+    if (!Number.isFinite(ouExitZ) || ouExitZ < -1 || ouExitZ >= ouEntryZ) throw new Error("OU 出场 z 阈值必须在 -1 到入场阈值之间（不含入场阈值），如 0 表示回到均值离场");
+    const ouMaxHalfLifeBars = parsed.ouMaxHalfLifeBars === undefined ? 30 : Number(parsed.ouMaxHalfLifeBars);
+    if (!Number.isFinite(ouMaxHalfLifeBars) || ouMaxHalfLifeBars < 1 || ouMaxHalfLifeBars > 500) {
+      throw new Error("OU 半衰期上限必须在 1 到 500 根之间");
+    }
+    // 卡尔曼平滑是实例级开关（策略无关预处理层）：旧存储/旧表单缺失按关，
+    // 填了非布尔值直接报错，不静默当关掩盖用户意图。
+    if (parsed.kalmanSmoothing !== undefined && typeof parsed.kalmanSmoothing !== "boolean") {
+      throw new Error("卡尔曼信号平滑必须是开关值");
+    }
+    const kalmanSmoothing = parsed.kalmanSmoothing === true;
+    return {
+      name, type, symbol, interval, positionFraction, leverage, stopLossPct, trailingStopPct,
+      ouLookbackBars, ouEntryZ, ouExitZ, ouMaxHalfLifeBars, kalmanSmoothing,
+    };
   }
 
   /** 从持久化行/JSON 恢复实例；字段缺失或类型不对返回 null，由调用方跳过坏数据。 */

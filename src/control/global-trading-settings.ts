@@ -9,7 +9,7 @@
  * - 其余方向/仓位/风险开关只约束策略自动下单，不约束手动交易。
  * - 金额上限为 0 表示不限制；单笔上限按保证金计，持仓上限按名义价值计。
  * - 数学风控（GARCH/Kelly/VaR）默认关闭，只管策略入场定仓/预检，
- *   不拦止损与手动交易；计算口径在 src/risk/math-risk.ts。
+ *   不拦止损与手动交易；计算口径在 src/math-models/。
  */
 
 /** 策略方向控制：both=买卖都允许，buyOnly=只买不卖，sellOnly=只卖不买。 */
@@ -48,6 +48,9 @@ export interface GlobalTradingSettings {
   varLimitPct: number;
   /** VaR 历史模拟回看根数。 */
   varLookbackBars: number;
+  // 注：卡尔曼信号平滑已改为策略实例级开关（数学模型预处理层与策略解耦，
+  // 见 StrategyInstance.kalmanSmoothing），不再是全局设置；旧存储里的
+  // kalmanEnabled 字段会被忽略，各实例默认关、行为不变。
   /** 最近一次变更时间（Unix 毫秒），页面展示与日志对账用。 */
   updatedAt: number;
 }

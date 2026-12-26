@@ -12,6 +12,7 @@ import { Component } from "react";
 import type { ReactElement } from "react";
 import type { DashboardState } from "../../src/dashboard/dashboard-types.js";
 import { ApiClient } from "./services/ApiClient.js";
+import { DashboardStateDefaults } from "./services/DashboardStateDefaults.js";
 import { DashboardSocket } from "./services/DashboardSocket.js";
 import type { SocketStatus } from "./services/DashboardSocket.js";
 import { AdminLayout } from "./layout/AdminLayout.js";
@@ -35,8 +36,10 @@ const EMPTY_STATE: DashboardState = {
   ai: { enabled: false, decisionMode: "advisory", model: "gpt-4o-mini", latest: null, history: [], outcomeReviews: [] },
   activity: [], strategies: [], strategyInstances: [], orders: [],
   automation: { enabled: false, strategyIds: [] }, executions: [],
-  settings: { masterTradingEnabled: true, autoTradingEnabled: true, directionMode: "both", blockNewPositions: false, blockStrategySellExisting: false, blockStopLossSell: false, maxSingleMarginUsdt: 0, maxPositionNotionalUsdt: 0, dailyMaxLossUsdt: 0, updatedAt: 0 },
-  settingsRuntime: { dailyRealizedPnl: 0, dailyUnrealizedPnl: 0, dailyPnl: 0, dailyLossLimitReached: false },
+  // 设置与数学读数必须补齐全部字段：刷新恢复到设置页时首屏先渲染空状态，
+  // 缺 mathRisk 会让 SettingsPage 解构 undefined 整页崩溃（ErrorBoundary 兜底）。
+  settings: DashboardStateDefaults.settings(),
+  settingsRuntime: DashboardStateDefaults.settingsRuntime(null, "1d"),
 };
 
 /** 当前页面持久化键：只存页面标识，不涉及任何交易数据。 */
@@ -117,12 +120,12 @@ export class App extends Component<Record<string, never>, AppState> {
     // 先拉快照再开推送：推送可能要等下一次状态变化才发，快照保证首屏有数据。
     void this.api.getState()
       .then((snapshot) => {
-        if (snapshot) this.setState({ dashboard: snapshot, hasSnapshot: true });
+        if (snapshot) this.setState({ dashboard: DashboardStateDefaults.normalize(snapshot), hasSnapshot: true });
         else this.setState({ snapshotFailed: true });
       })
       .catch(() => this.setState({ snapshotFailed: true }));
     this.socket = new DashboardSocket(
-      (dashboard) => this.setState({ dashboard, hasSnapshot: true, snapshotFailed: false }),
+      (dashboard) => this.setState({ dashboard: DashboardStateDefaults.normalize(dashboard), hasSnapshot: true, snapshotFailed: false }),
       (socketStatus) => this.setState({ socketStatus }),
     );
     this.socket.connect();
@@ -186,7 +189,7 @@ export class App extends Component<Record<string, never>, AppState> {
     this.setState({ switching: true, chartLoading: true, chartError: null });
     try {
       const dashboard = await request();
-      this.setState({ dashboard });
+      this.setState({ dashboard: DashboardStateDefaults.normalize(dashboard) });
     } catch (error) {
       const message = error instanceof Error ? error.message : failMessage;
       this.setState({ chartError: message });
@@ -230,11 +233,11 @@ export class App extends Component<Record<string, never>, AppState> {
     if (!this.state.hasSnapshot) {
       const snapshot = await this.api.getState();
       if (!snapshot) throw new Error("后端状态接口未响应，请确认后端已启动（npm run dev）");
-      this.setState({ dashboard: snapshot, hasSnapshot: true, snapshotFailed: false });
+      this.setState({ dashboard: DashboardStateDefaults.normalize(snapshot), hasSnapshot: true, snapshotFailed: false });
       return;
     }
     const dashboard = await this.api.retryConnection();
-    this.setState({ dashboard, hasSnapshot: true });
+    this.setState({ dashboard: DashboardStateDefaults.normalize(dashboard), hasSnapshot: true });
   };
 
   /**

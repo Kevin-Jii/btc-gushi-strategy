@@ -124,11 +124,13 @@ export interface StrategyBacktestInput {
   trialCount?: number;
   /** 数学风控回测开关；参数取设置页当前值，未传跟随设置页开关。 */
   mathRisk?: { garchEnabled?: boolean; kellyEnabled?: boolean; varEnabled?: boolean };
+  /** 卡尔曼信号平滑（策略无关）：未传跟随该实例开关，默认关。 */
+  kalmanFilter?: boolean;
 }
 
 /** 策略历史回测结果，与后端 HistoryBacktestResult 同口径。 */
 export interface StrategyBacktestResult {
-  instance: { id: string; name: string; type: string; symbol: string; interval: string; positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number };
+  instance: { id: string; name: string; type: string; symbol: string; interval: string; positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number; kalmanSmoothing?: boolean };
   source: "okx" | "csv";
   /** 本次回测实际周期，与 instance.interval（实盘周期）可不同。 */
   interval: string;
@@ -156,6 +158,9 @@ export interface StrategyBacktestResult {
       fullKellyFraction: number | null; halfKellyCapFraction: number | null; note: string;
     };
     varBlockedSignals: number; kellyBlockedSignals: number; garchScaledEntries: number;
+    /** EVT 尾部风险（只展示不拦截）；样本不足为 null。 */
+    evt: { samples: number; exceedances: number; thresholdPct: number; shapeXi: number; var99Pct: number; var999Pct: number; cvar999Pct: number; maxObservedLossPct: number } | null;
+    kalmanFilter: boolean;
   };
   openPosition: { entryTimestamp: number; entryPrice: number; quantity: number; margin: number; unrealizedPnl: number; entryReason: string } | null;
   latest: { canOrder: boolean; action: string; signal: string | null; reason: string; at: number; price: number };
@@ -174,11 +179,18 @@ export interface TradePayload {
 /** 策略实例表单参数，与后端 StrategyInstanceInput 同口径。 */
 export interface StrategyInstanceInput {
   name: string;
-  type: "gushi-ma" | "macd-kdj-momentum";
+  type: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion";
   symbol: string;
   interval: string;
   positionFraction: number;
   leverage: number;
   stopLossPct: number;
   trailingStopPct: number;
+  /** OU 参数（仅 OU 类型生效）。 */
+  ouLookbackBars: number;
+  ouEntryZ: number;
+  ouExitZ: number;
+  ouMaxHalfLifeBars: number;
+  /** 卡尔曼信号平滑（数学模型预处理层，全策略类型通用，默认关）。 */
+  kalmanSmoothing: boolean;
 }

@@ -1,6 +1,7 @@
 /**
  * StrategyInstanceForm —— 新增/编辑策略实例的表单弹窗。
  * 职责：收集名称、类型、标的（OKX 查询选择）、周期、仓位比例、杠杆与止损参数，
+ * OU 均值回归类型额外收集回望窗口/入场 z/出场 z/半衰期上限；
  * 百分比字段以 % 输入、提交时换算成后端的小数口径；校验以后端为准，
  * 后端报错原样显示在表单底部，不静默修正用户填的参数。
  * 协作：StrategyPage 控制开关与编辑对象；保存成功后关闭，列表经 WS 推送刷新。
@@ -21,7 +22,7 @@ interface StrategyInstanceFormProps {
 
 interface StrategyInstanceFormState {
   name: string;
-  type: "gushi-ma" | "macd-kdj-momentum";
+  type: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion";
   symbol: string;
   interval: string;
   /** 以下三项以百分比字符串保存输入，提交时除以 100。 */
@@ -29,6 +30,13 @@ interface StrategyInstanceFormState {
   leverage: string;
   stopLossPercent: string;
   trailingPercent: string;
+  /** OU 参数（仅 OU 类型展示/生效）：窗口根数、z 阈值、半衰期上限根数。 */
+  ouLookbackBars: string;
+  ouEntryZ: string;
+  ouExitZ: string;
+  ouMaxHalfLifeBars: string;
+  /** 卡尔曼信号平滑（数学模型预处理层，全类型通用）：只平滑信号输入，默认关。 */
+  kalmanSmoothing: boolean;
   saving: boolean;
   error: string | null;
 }
@@ -37,6 +45,7 @@ interface StrategyInstanceFormState {
 const INTERVALS: Record<StrategyInstanceFormState["type"], string[]> = {
   "gushi-ma": ["1h", "1d", "1w", "1M"],
   "macd-kdj-momentum": ["5m", "15m"],
+  "ou-mean-reversion": ["1h", "4h", "1d", "1w"],
 };
 
 export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, StrategyInstanceFormState> {
@@ -53,6 +62,11 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
           leverage: String(editing.leverage),
           stopLossPercent: String(editing.stopLossPct * 100),
           trailingPercent: String(editing.trailingStopPct * 100),
+          ouLookbackBars: String(editing.ouLookbackBars ?? 60),
+          ouEntryZ: String(editing.ouEntryZ ?? 2),
+          ouExitZ: String(editing.ouExitZ ?? 0),
+          ouMaxHalfLifeBars: String(editing.ouMaxHalfLifeBars ?? 30),
+          kalmanSmoothing: editing.kalmanSmoothing === true,
           saving: false,
           error: null,
         }
@@ -65,6 +79,11 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
           leverage: "3",
           stopLossPercent: "8",
           trailingPercent: "8",
+          ouLookbackBars: "60",
+          ouEntryZ: "2",
+          ouExitZ: "0",
+          ouMaxHalfLifeBars: "30",
+          kalmanSmoothing: false,
           saving: false,
           error: null,
         };
@@ -90,6 +109,11 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
       leverage: Number(s.leverage),
       stopLossPct: Number(s.stopLossPercent) / 100,
       trailingStopPct: Number(s.trailingPercent) / 100,
+      ouLookbackBars: Number(s.ouLookbackBars),
+      ouEntryZ: Number(s.ouEntryZ),
+      ouExitZ: Number(s.ouExitZ),
+      ouMaxHalfLifeBars: Number(s.ouMaxHalfLifeBars),
+      kalmanSmoothing: s.kalmanSmoothing,
     };
   }
 
@@ -127,6 +151,7 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
               <select className="input" value={s.type} disabled={Boolean(editing)} onChange={(e) => this.changeType(e.target.value as StrategyInstanceFormState["type"])}>
                 <option value="gushi-ma">葛氏八法则 · MA 趋势</option>
                 <option value="macd-kdj-momentum">MACD + KDJ 动量策略</option>
+                <option value="ou-mean-reversion">OU 均值回归 · 震荡</option>
               </select>
             </div>
             <div className="field">
@@ -161,9 +186,36 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
               <label>移动止损回撤 %</label>
               <input className="input" inputMode="decimal" value={s.trailingPercent} onChange={(e) => this.setState({ trailingPercent: e.target.value })} />
             </div>
+            {s.type === "ou-mean-reversion" && (
+              <>
+                <div className="field">
+                  <label>OU 回望窗口（根）</label>
+                  <input className="input" inputMode="numeric" value={s.ouLookbackBars} onChange={(e) => this.setState({ ouLookbackBars: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>OU 入场 z（偏离均值 σ）</label>
+                  <input className="input" inputMode="decimal" value={s.ouEntryZ} onChange={(e) => this.setState({ ouEntryZ: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>OU 出场 z（回归至）</label>
+                  <input className="input" inputMode="decimal" value={s.ouExitZ} onChange={(e) => this.setState({ ouExitZ: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>OU 半衰期上限（根）</label>
+                  <input className="input" inputMode="decimal" value={s.ouMaxHalfLifeBars} onChange={(e) => this.setState({ ouMaxHalfLifeBars: e.target.value })} />
+                </div>
+              </>
+            )}
           </div>
+          <label className="small" style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
+            <input type="checkbox" checked={s.kalmanSmoothing} onChange={(e) => this.setState({ kalmanSmoothing: e.target.checked })} />
+            <span>卡尔曼信号平滑（数学模型预处理层，策略无关）：信号输入先经卡尔曼滤波平滑再喂策略，只平滑输入、不改规则/成交价/止损。默认关，先历史回测对比再开实盘。</span>
+          </label>
           {s.type === "macd-kdj-momentum" && (
             <div className="small muted">提示：MACD+KDJ 持仓止损走 ATR 口径，上面的固定/移动止损百分比对该类型不生效；仓位比例与杠杆生效。</div>
+          )}
+          {s.type === "ou-mean-reversion" && (
+            <div className="small muted">提示：OU 逆势入场（z 向下穿越入场阈值且半衰期过滤通过才买，回归出场阈值离场），单边行情靠固定止损兜底；先历史回测、默认停用，不要直接开自动。</div>
           )}
           <div className="small muted">保存后默认停用（编辑不改变启停状态）；启用后仅当标的+周期与当前图表一致时真正运行。</div>
           {s.error && <div className="strategy-form-error">{s.error}</div>}

@@ -18,7 +18,7 @@ import { TradeLock } from "../utils/trade-lock.js";
 import { LiveStrategyEvaluator } from "./live-strategy-evaluator.js";
 import { ChartInterval } from "../exchange/interval.js";
 import { GlobalTradingSettingsModel, type CloseKind, type GlobalTradingSettings, type TradeSource } from "../control/global-trading-settings.js";
-import { EntrySizer } from "../risk/math-risk.js";
+import { EntrySizer } from "../math-models/entry-sizer.js";
 
 export type { LiveTraderAction, LiveTraderOptions, LiveTraderStatus } from "./live-trader-types.js";
 
@@ -47,14 +47,14 @@ export class LiveTrader {
   private manualReviewFingerprint: string | null = null;
   private manualReviewResult: AiValidation | null = null;
   private automationEnabled = false;
-  private readonly enabledStrategyIds = new Set<"gushi-ma" | "macd-kdj-momentum">();
+  private readonly enabledStrategyIds = new Set<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion">();
   /**
    * 当前运行实例的执行参数（仓位比例/杠杆/止损），由仪表盘按启用实例下发。
    * 未下发时全部回退全局配置，默认实例参数与全局一致，行为不回退。
    */
-  private readonly strategyParams: Partial<Record<"gushi-ma" | "macd-kdj-momentum", { positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number }>> = {};
-  private readonly strategyEvaluations: Partial<Record<"gushi-ma" | "macd-kdj-momentum", StrategyEvaluation>> = {};
-  private positionStrategyId: "gushi-ma" | "macd-kdj-momentum" | null = null;
+  private readonly strategyParams: Partial<Record<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", { positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number; ouLookbackBars?: number; ouEntryZ?: number; ouExitZ?: number; ouMaxHalfLifeBars?: number; kalmanSmoothing?: boolean }>> = {};
+  private readonly strategyEvaluations: Partial<Record<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", StrategyEvaluation>> = {};
+  private positionStrategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | null = null;
   private readonly tradeLock = new TradeLock();
   /**
    * 生命周期串行链：启动、周期/交易对切换、停止全部排队执行。
@@ -98,6 +98,7 @@ export class LiveTrader {
     // 先校验再动任何状态：非法周期直接明确报错，旧行情流保持不动。
     const normalized = ChartInterval.normalize(interval);
     if (this.enabledStrategyIds.has("macd-kdj-momentum") && !/^(5m|15m)$/.test(normalized)) throw new Error("MACD + KDJ 策略只支持 5m 或 15m 周期，请先停用该策略再切换");
+    if (this.enabledStrategyIds.has("ou-mean-reversion") && !/^(1h|4h|1d|1w)$/.test(normalized)) throw new Error("OU 均值回归只支持 1h / 4h / 1d / 1w 周期，请先停用该策略再切换");
     const previousInterval = this.client.interval ?? "1d";
     if (normalized === previousInterval && this.started) return;
     // 预加载新周期历史：拉不到就报错且不拆旧流（旧实现先拆流清数据、失败后界面全空）。
@@ -174,9 +175,9 @@ export class LiveTrader {
   /** 交易服务是否已成功启动；后台重试据此决定是否停止重试。 */
   public get isStarted(): boolean { return this.started; }
   public get isAutomationEnabled(): boolean { return this.automationEnabled; }
-  public get activeStrategyIds(): Array<"gushi-ma" | "macd-kdj-momentum"> { return [...this.enabledStrategyIds]; }
-  public get strategyNames(): Record<"gushi-ma" | "macd-kdj-momentum", string> { return { "gushi-ma": "葛氏八法则 · MA 趋势", "macd-kdj-momentum": "MACD + KDJ 动量策略" }; }
-  public setAutomationStrategies(strategyIds: Array<"gushi-ma" | "macd-kdj-momentum">): void {
+  public get activeStrategyIds(): Array<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion"> { return [...this.enabledStrategyIds]; }
+  public get strategyNames(): Record<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", string> { return { "gushi-ma": "葛氏八法则 · MA 趋势", "macd-kdj-momentum": "MACD + KDJ 动量策略", "ou-mean-reversion": "OU 均值回归 · 震荡" }; }
+  public setAutomationStrategies(strategyIds: Array<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion">): void {
     this.enabledStrategyIds.clear();
     for (const id of strategyIds) this.enabledStrategyIds.add(id);
     this.automationEnabled = this.enabledStrategyIds.size > 0;
@@ -187,12 +188,26 @@ export class LiveTrader {
    * 下发某策略类型当前运行实例的执行参数；传 null 清除并回退全局配置。
    * 只影响之后的自动入场与持仓止损评估，不改已开仓位的入场价/数量。
    */
-  public setStrategyParams(strategyId: "gushi-ma" | "macd-kdj-momentum", params: { positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number } | null): void {
+  public setStrategyParams(strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", params: { positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number; ouLookbackBars?: number; ouEntryZ?: number; ouExitZ?: number; ouMaxHalfLifeBars?: number; kalmanSmoothing?: boolean } | null): void {
     if (params) this.strategyParams[strategyId] = params;
     else delete this.strategyParams[strategyId];
+    // 卡尔曼信号平滑是实例级开关（数学模型预处理层，策略无关）：
+    // 按当前运行实例下发到评估器；无运行实例时关闭。切换后重放已收盘
+    // 历史重建该策略状态，保证信号输入全程同口径（全平滑或全原始）。
+    const kalmanSmoothing = params?.kalmanSmoothing === true;
+    if (this.evaluator.setKalmanSmoothing(strategyId, kalmanSmoothing)) {
+      for (const candle of this.candles) {
+        if (candle.isClosed === false) continue;
+        const evaluation = this.processStrategyCandle(strategyId, candle);
+        if (evaluation) this.strategyEvaluations[strategyId] = evaluation;
+      }
+      logger.info(`卡尔曼信号平滑（${strategyId}）已${kalmanSmoothing ? "开启（信号输入经卡尔曼平滑，成交/止损仍用真实价）" : "关闭（信号输入恢复原始 K 线）"}，已重放 ${this.candles.length} 根历史重建状态`);
+    }
   }
   /** 下发全局设置（设置页改动/启动加载）：只影响之后的下单判定，不动已有持仓。 */
   public setGlobalSettings(settings: GlobalTradingSettings): void {
+    // 卡尔曼平滑不在全局设置里：它是策略实例级开关（见 setStrategyParams），
+    // 数学模型预处理层与策略解耦，不绑某个策略类型。
     this.globalSettings = { ...settings };
     this.emitUpdate();
   }
@@ -279,6 +294,7 @@ export class LiveTrader {
       this.lastEvaluatedCandleTimestamp = 0;
       delete this.strategyEvaluations["gushi-ma"];
       delete this.strategyEvaluations["macd-kdj-momentum"];
+      delete this.strategyEvaluations["ou-mean-reversion"];
       this.evaluator.reset(this.options.config);
     } catch (error) {
       throw new Error(`清理上次启动残留失败：${error instanceof Error ? error.message : String(error)}`);
@@ -299,9 +315,11 @@ export class LiveTrader {
       this.candles.push(candle);
       const gushi = this.processStrategyCandle("gushi-ma", candle);
       const macdKdj = this.processStrategyCandle("macd-kdj-momentum", candle);
+      const ou = this.processStrategyCandle("ou-mean-reversion", candle);
       if (gushi) this.strategyEvaluations["gushi-ma"] = gushi;
       if (macdKdj) this.strategyEvaluations["macd-kdj-momentum"] = macdKdj;
-      this.latestEvaluation = gushi ?? macdKdj;
+      if (ou) this.strategyEvaluations["ou-mean-reversion"] = ou;
+      this.latestEvaluation = gushi ?? macdKdj ?? ou;
       this.lastCandleTimestamp = Math.max(this.lastCandleTimestamp, candle.timestamp);
       this.lastEvaluatedCandleTimestamp = Math.max(this.lastEvaluatedCandleTimestamp, candle.timestamp);
       this.latestCandle = candle;
@@ -347,8 +365,14 @@ export class LiveTrader {
   }
 
   /** 委托评估器对单策略做收盘评估；口径见 LiveStrategyEvaluator。 */
-  private processStrategyCandle(strategyId: "gushi-ma" | "macd-kdj-momentum", candle: Candle): StrategyEvaluation | null {
-    return this.evaluator.process(strategyId, candle, this.candles);
+  private processStrategyCandle(strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", candle: Candle): StrategyEvaluation | null {
+    const params = this.strategyParams["ou-mean-reversion"];
+    return this.evaluator.process(strategyId, candle, this.candles, {
+      lookbackBars: params?.ouLookbackBars ?? 60,
+      entryZ: params?.ouEntryZ ?? 2,
+      exitZ: params?.ouExitZ ?? 0,
+      maxHalfLifeBars: params?.ouMaxHalfLifeBars ?? 30,
+    });
   }
 
   /** 处理一根已收盘 K 线；未收盘更新不会进入策略。 */
@@ -370,13 +394,15 @@ export class LiveTrader {
     this.lastEvaluatedCandleTimestamp = candle.timestamp;
     const gushi = this.processStrategyCandle("gushi-ma", candle);
     const macdKdj = this.processStrategyCandle("macd-kdj-momentum", candle);
+    const ou = this.processStrategyCandle("ou-mean-reversion", candle);
     if (gushi) this.strategyEvaluations["gushi-ma"] = gushi;
     if (macdKdj) this.strategyEvaluations["macd-kdj-momentum"] = macdKdj;
+    if (ou) this.strategyEvaluations["ou-mean-reversion"] = ou;
     const entryStrategyId = this.activeStrategyIds.find((id) => this.strategyEvaluations[id]?.entrySignal && this.strategyEvaluations[id]?.signal.buy !== null);
     const entryEvaluation = entryStrategyId ? this.strategyEvaluations[entryStrategyId] : null;
     const exitEvaluation = this.positionStrategyId ? this.strategyEvaluations[this.positionStrategyId] : null;
     this.latestCandle = candle;
-    this.latestEvaluation = exitEvaluation ?? entryEvaluation ?? gushi ?? macdKdj;
+    this.latestEvaluation = exitEvaluation ?? entryEvaluation ?? gushi ?? macdKdj ?? ou;
     this.emitUpdate();
 
     await this.withTradeLock(async () => {
@@ -459,7 +485,7 @@ export class LiveTrader {
     return result;
   }
 
-  private async openPosition(price: number, reason: string, manualMarginAmount?: number, leverage?: number, contracts?: number, strategyId: "gushi-ma" | "macd-kdj-momentum" = "gushi-ma", source: TradeSource = "strategy"): Promise<void> {
+  private async openPosition(price: number, reason: string, manualMarginAmount?: number, leverage?: number, contracts?: number, strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" = "gushi-ma", source: TradeSource = "strategy"): Promise<void> {
     const balances = await this.client.getBalances();
     const quote = balances.find((balance) => balance.asset === this.currentQuoteAsset);
     // quoteAmount 语义：永续=保证金（名义=保证金×杠杆，由 marketBuy 换算），现货=花费金额。

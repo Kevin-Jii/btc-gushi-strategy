@@ -14,9 +14,10 @@ import { MarketChart } from "../components/MarketChart.js";
 import { PositionsTable } from "../components/PositionsTable.js";
 import { OrdersTable } from "../components/OrdersTable.js";
 import { ActivityList } from "../components/ActivityList.js";
+import { MathModelsPanel } from "../math-models/MathModelsPanel.js";
 
-/** 底部页签标识：持仓 / 订单 / 活动（OKX 式页签区）。 */
-type BottomTab = "positions" | "orders" | "activity";
+/** 底部页签标识：持仓 / 订单 / 活动 / 数据模型（OKX 式页签区）。 */
+type BottomTab = "positions" | "orders" | "activity" | "math-models";
 
 // 与后端 ChartInterval 白名单一致（含 1m；OKX 无 1Y bar 故不提供 1y）。
 const INTERVALS = ["1m", "5m", "15m", "1h", "1d", "1w", "1M"];
@@ -78,10 +79,10 @@ export class OverviewPage extends Component<OverviewPageProps, { bottomTab: Bott
             </div>
           )}
         </div>
-        {/* 底部页签区：持仓/订单/活动同屏切换，不必跳页 */}
+        {/* 底部页签区：持仓/订单/活动/数据模型同屏切换，不必跳页 */}
         <GlassCard className="bottom-tabs">
           <div className="tabs">
-            {([["positions", "持仓"], ["orders", "订单"], ["activity", "活动"]] as Array<[BottomTab, string]>).map(([tab, label]) => (
+            {([["positions", "持仓"], ["orders", "订单"], ["activity", "活动"], ["math-models", "数据模型"]] as Array<[BottomTab, string]>).map(([tab, label]) => (
               <button
                 key={tab}
                 className={`tab ${this.state.bottomTab === tab ? "active" : ""}`}
@@ -94,6 +95,7 @@ export class OverviewPage extends Component<OverviewPageProps, { bottomTab: Bott
           {this.state.bottomTab === "positions" && <PositionsTable state={state} />}
           {this.state.bottomTab === "orders" && <OrdersTable state={state} limit={20} />}
           {this.state.bottomTab === "activity" && <ActivityList state={state} limit={30} />}
+          {this.state.bottomTab === "math-models" && <MathModelsPanel state={state} />}
         </GlassCard>
       </div>
     );

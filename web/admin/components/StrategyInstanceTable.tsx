@@ -28,6 +28,7 @@ interface StrategyInstanceTableState {
 const TYPE_NAMES: Record<StrategyInstanceView["type"], string> = {
   "gushi-ma": "葛氏",
   "macd-kdj-momentum": "MACD+KDJ",
+  "ou-mean-reversion": "OU 均值回归",
 };
 
 export class StrategyInstanceTable extends Component<StrategyInstanceTableProps, StrategyInstanceTableState> {
@@ -104,6 +105,9 @@ export class StrategyInstanceTable extends Component<StrategyInstanceTableProps,
                     <td className="align-left">{instance.interval}</td>
                     <td className="align-left">
                       {(instance.positionFraction * 100).toFixed(0)}% · {instance.leverage}x · 止损 {(instance.stopLossPct * 100).toFixed(1)}% / 移动 {(instance.trailingStopPct * 100).toFixed(1)}%
+                      {instance.type === "ou-mean-reversion" && (
+                        <div className="small muted">窗口 {instance.ouLookbackBars} 根 · 入场 z{instance.ouEntryZ} / 出场 z{instance.ouExitZ} · 半衰期≤{instance.ouMaxHalfLifeBars} 根</div>
+                      )}
                     </td>
                     <td className="align-left">{this.statusBadge(instance)}</td>
                     <td className={instance.profit >= 0 ? "up" : "down"}>

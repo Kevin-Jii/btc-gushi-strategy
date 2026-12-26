@@ -117,3 +117,15 @@ CREATE TABLE IF NOT EXISTS app_settings (
   setting_value JSONB NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 策略实例增列（幂等迁移，旧库启动自动补齐）：
+-- OU 参数列 + 卡尔曼信号平滑实例级开关（数学模型预处理层，策略无关，默认关）；
+-- 类型约束补 OU（旧约束只有葛氏/MACD+KDJ，OU 实例落 PG 会被拒）。
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS ou_lookback_bars INTEGER NOT NULL DEFAULT 60;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS ou_entry_z NUMERIC(10, 6) NOT NULL DEFAULT 2;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS ou_exit_z NUMERIC(10, 6) NOT NULL DEFAULT 0;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS ou_max_half_life_bars NUMERIC(10, 6) NOT NULL DEFAULT 30;
+ALTER TABLE strategy_instances ADD COLUMN IF NOT EXISTS kalman_smoothing BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE strategy_instances DROP CONSTRAINT IF EXISTS strategy_instances_strategy_type_check;
+ALTER TABLE strategy_instances ADD CONSTRAINT strategy_instances_strategy_type_check
+  CHECK (strategy_type IN ('gushi-ma', 'macd-kdj-momentum', 'ou-mean-reversion'));

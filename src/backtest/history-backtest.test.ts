@@ -36,12 +36,13 @@ function instance(type: StrategyInstance["type"]): StrategyInstance {
     name: "回测测试",
     type,
     symbol: "BTC-USDT-SWAP",
-    interval: type === "gushi-ma" ? "1d" : "15m",
+    interval: type === "gushi-ma" ? "1d" : type === "ou-mean-reversion" ? "4h" : "15m",
     enabled: false,
     positionFraction: 0.5,
     leverage: 3,
     stopLossPct: 0.08,
     trailingStopPct: 0.08,
+    ouLookbackBars: 60, ouEntryZ: 2, ouExitZ: 0, ouMaxHalfLifeBars: 30, kalmanSmoothing: false,
     builtin: false,
     createdAt: 0,
     updatedAt: 0,
@@ -141,3 +142,27 @@ assert.throws(
 }
 
 console.log("history-backtest.test.ts 全部通过");
+
+
+// 第二批：OU 路径可跑、EVT 展示字段、卡尔曼开关不崩且结果可复现。
+{
+  const candles = syntheticCandles(600);
+  const ou = HistoryBacktestEngine.run(instance("ou-mean-reversion"), candles, "csv", { interval: "4h" });
+  assert.equal(ou.instance.type, "ou-mean-reversion");
+  assert.equal(ou.summary.kalmanFilter, false);
+  assert.ok(ou.summary.evt === null || ou.summary.evt.var999Pct >= ou.summary.evt.var99Pct);
+  const kalmanOff = HistoryBacktestEngine.run(instance("gushi-ma"), candles, "csv", {});
+  const kalmanOn = HistoryBacktestEngine.run(instance("gushi-ma"), candles, "csv", { kalmanFilter: true });
+  const kalmanOnAgain = HistoryBacktestEngine.run(instance("gushi-ma"), candles, "csv", { kalmanFilter: true });
+  assert.equal(kalmanOff.summary.kalmanFilter, false);
+  assert.equal(kalmanOn.summary.kalmanFilter, true);
+  assert.equal(kalmanOn.summary.finalEquity, kalmanOnAgain.summary.finalEquity);
+  // 卡尔曼预处理层策略无关：MACD+KDJ/OU 开平滑同样可跑且可复现，不再只作用于葛氏。
+  for (const type of ["macd-kdj-momentum", "ou-mean-reversion"] as const) {
+    const on = HistoryBacktestEngine.run(instance(type), candles, "csv", { kalmanFilter: true });
+    const onAgain = HistoryBacktestEngine.run(instance(type), candles, "csv", { kalmanFilter: true });
+    assert.equal(on.summary.kalmanFilter, true);
+    assert.equal(on.summary.finalEquity, onAgain.summary.finalEquity);
+    assert.ok(!on.warnings.some((line) => line.includes("卡尔曼") && line.includes("不生效")), "平滑对任意策略都应生效");
+  }
+}

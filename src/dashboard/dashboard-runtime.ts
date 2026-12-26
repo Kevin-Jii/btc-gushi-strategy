@@ -8,7 +8,7 @@ import { createStrategyConfig } from "../config/strategy.config.js";
 import { loadCandlesFromCsvContent } from "../data/market-data.js";
 import { runBacktest } from "../backtest/backtest-engine.js";
 import { CsvCandleParser, HistoryBacktestEngine } from "../backtest/history-backtest.js";
-import { GarchVolatility, HistoricalVar, KellySizer } from "../risk/math-risk.js";
+import { EvtTailRisk, GarchVolatility, HistoricalVar, KalmanTrendFilter, KellySizer, OuMeanReversion, defaultOuConfig } from "../math-models/index.js";
 import type { AccountBalance } from "../exchange/trading-types.js";
 import { LiveTrader } from "../live/live-trader.js";
 import type { LiveTraderAction, LiveTraderStatus } from "../live/live-trader.js";
@@ -106,7 +106,7 @@ export class DashboardRuntime {
       onTradeBlocked: (detail) => this.addActivity({ type: "system", title: "下单被全局设置拦截", detail }),
       onRiskNotice: (detail) => this.addActivity({ type: "system", title: "数学风控定仓", detail }),
       getStrategyTradeReturns: (strategyId) => this.strategyTradeReturns(strategyId),
-      onAiReview: (input, result) => { const inferredStrategyId = String(input.evaluation.signal.buy) === "MACD_KDJ_BUY" || String(input.evaluation.signal.sell) === "MACD_KDJ_EXIT" ? "macd-kdj-momentum" : "gushi-ma"; const strategyId = this.trader.getStatus().positionStrategyId ?? inferredStrategyId; return this.repository?.saveAiReview({ strategyId, strategyName: this.trader.strategyNames[strategyId], strategyVersion: "1.0.0", interval: this.runtime.client.interval ?? this.runtime.interval, input, result }); },
+      onAiReview: (input, result) => { const inferredStrategyId = String(input.evaluation.signal.buy) === "MACD_KDJ_BUY" || String(input.evaluation.signal.sell) === "MACD_KDJ_EXIT" ? "macd-kdj-momentum" : String(input.evaluation.signal.buy) === "OU_BUY" || String(input.evaluation.signal.sell) === "OU_EXIT" ? "ou-mean-reversion" : "gushi-ma"; const strategyId = this.trader.getStatus().positionStrategyId ?? inferredStrategyId; return this.repository?.saveAiReview({ strategyId, strategyName: this.trader.strategyNames[strategyId], strategyVersion: "1.0.0", interval: this.runtime.client.interval ?? this.runtime.interval, input, result }); },
     });
   }
 
@@ -487,13 +487,60 @@ export class DashboardRuntime {
     const closes = status.recentCandles.map((candle) => candle.close);
     const forecast = GarchVolatility.forecastAnnualizedVol(closes, interval, this.globalSettings.garchLookbackBars);
     const varEstimate = HistoricalVar.estimate(closes, this.globalSettings.varLookbackBars);
+    // EVT 尾部展示：与 VaR 同一收盘价序列，只展示不拦截（样本不足为 null）。
+    const evt = EvtTailRisk.estimate(closes, 1000);
+    // 卡尔曼展示读数：用近 300 根已收盘 K 线重放同一滤波器，不触碰实盘信号层状态；
+    // 实盘信号层是否启用以设置页开关为准，这里只回答「平滑价/趋势现在在哪」。
+    const kalmanFilter = new KalmanTrendFilter();
+    for (const close of closes) kalmanFilter.update(close);
+    const latestClose = closes.at(-1) ?? null;
+    const filteredClose = closes.length >= 2 ? kalmanFilter.filteredClose : null;
+    // OU 展示读数：优先取已启用且标的匹配的 OU 实例参数，其次任意 OU 实例，无则默认参数。
+    const ouInstance = this.strategyInstances.find((item) => item.type === "ou-mean-reversion" && item.enabled && item.symbol === this.trader.symbol)
+      ?? this.strategyInstances.find((item) => item.type === "ou-mean-reversion");
+    const ouConfig = ouInstance
+      ? { lookbackBars: ouInstance.ouLookbackBars, entryZ: ouInstance.ouEntryZ, exitZ: ouInstance.ouExitZ, maxHalfLifeBars: ouInstance.ouMaxHalfLifeBars }
+      : defaultOuConfig;
+    const ouSnapshot = OuMeanReversion.evaluate(status.recentCandles, ouConfig);
     return {
       interval,
       garchForecastVolPct: forecast === null ? null : forecast * 100,
       garchScale: forecast === null ? 1 : GarchVolatility.scaleFactor(forecast, this.globalSettings.garchTargetVolPct),
       var99Pct: varEstimate?.var99Pct ?? null,
       cvar99Pct: varEstimate?.cvar99Pct ?? null,
-      kelly: (["gushi-ma", "macd-kdj-momentum"] as const).map((strategyId) => {
+      evt: evt === null ? null : {
+        samples: evt.samples,
+        exceedances: evt.exceedances,
+        thresholdPct: evt.thresholdPct,
+        shapeXi: evt.shapeXi,
+        var99Pct: evt.var99Pct,
+        var999Pct: evt.var999Pct,
+        cvar999Pct: evt.cvar999Pct,
+        maxObservedLossPct: evt.maxObservedLossPct,
+      },
+      kalman: {
+        bars: closes.length,
+        filteredClose,
+        latestClose,
+        deviationPct: filteredClose !== null && latestClose !== null && filteredClose > 0
+          ? (latestClose / filteredClose - 1) * 100 : null,
+        slopePctPerBar: closes.length >= 2 ? kalmanFilter.trendSlopePerBar * 100 : null,
+      },
+      ou: {
+        instanceName: ouInstance ? ouInstance.name : "默认参数（无 OU 实例）",
+        lookbackBars: ouConfig.lookbackBars,
+        entryZ: ouConfig.entryZ,
+        exitZ: ouConfig.exitZ,
+        maxHalfLifeBars: ouConfig.maxHalfLifeBars,
+        zScore: ouSnapshot?.zScore ?? null,
+        prevZScore: ouSnapshot?.prevZScore ?? null,
+        halfLifeBars: ouSnapshot?.halfLifeBars ?? null,
+        meanReverting: ouSnapshot?.meanReverting ?? null,
+        buy: ouSnapshot?.buy ?? null,
+        sell: ouSnapshot?.sell ?? null,
+        reason: ouSnapshot?.reason ?? `数据不足：OU 需要至少 ${ouConfig.lookbackBars + 1} 根已收盘 K 线，当前 ${status.recentCandles.length} 根`,
+      },
+      kelly: (["gushi-ma", "macd-kdj-momentum", "ou-mean-reversion"] as const).map((strategyId) => {
         const estimate = KellySizer.estimate(this.strategyTradeReturns(strategyId));
         return {
           strategyId,
@@ -554,7 +601,7 @@ export class DashboardRuntime {
    */
   public async configureAutomation(body: string): Promise<DashboardState> {
     const parsed = JSON.parse(body) as { strategyIds?: unknown; enabled?: unknown };
-    const strategyIds = Array.isArray(parsed.strategyIds) ? [...new Set(parsed.strategyIds.filter((id): id is StrategyType => id === "gushi-ma" || id === "macd-kdj-momentum"))] : [];
+    const strategyIds = Array.isArray(parsed.strategyIds) ? [...new Set(parsed.strategyIds.filter((id): id is StrategyType => id === "gushi-ma" || id === "macd-kdj-momentum" || id === "ou-mean-reversion"))] : [];
     if (strategyIds.length > 0) {
       if (strategyIds.includes("macd-kdj-momentum") && this.runtime.config.instrumentType !== "SWAP") throw new Error("MACD + KDJ 策略必须使用 OKX 永续合约（OKX_INSTRUMENT_TYPE=SWAP）");
       this.assertTradingReady();
@@ -682,7 +729,22 @@ export class DashboardRuntime {
         trailingStopPct: this.runtime.config.strategy.trailingStopPct,
       });
       for (const instance of this.strategyInstances) await this.instanceStore.save(instance);
-      logger.info("策略实例存储为空，已种入葛氏与 MACD+KDJ 默认实例");
+      logger.info("策略实例存储为空，已种入葛氏/MACD+KDJ/OU 默认实例（全部默认停用）");
+    } else if (!this.strategyInstances.some((item) => item.type === "ou-mean-reversion")) {
+      // 第二批升级补种：老存储没有 OU 实例时补一条内置默认（停用，不自动启用）。
+      const ouDefault = StrategyInstanceModel.defaults({
+        symbol: this.runtime.symbol,
+        interval: this.runtime.interval,
+        positionFraction: this.runtime.positionFraction,
+        leverage: Number(process.env.OKX_AUTO_LEVERAGE ?? 3),
+        stopLossPct: this.runtime.config.strategy.stopLossPct,
+        trailingStopPct: this.runtime.config.strategy.trailingStopPct,
+      }).find((item) => item.type === "ou-mean-reversion");
+      if (ouDefault) {
+        await this.instanceStore.save(ouDefault);
+        this.strategyInstances = [...this.strategyInstances, ouDefault];
+        logger.info("已补种 OU 均值回归默认实例（默认停用，需手动启用）");
+      }
     }
     this.refreshAutomationFromInstances();
   }
@@ -694,7 +756,7 @@ export class DashboardRuntime {
    */
   private refreshAutomationFromInstances(symbol = this.trader.symbol, interval = this.runtime.client.interval ?? this.runtime.interval): void {
     const runningTypes = new Set<StrategyType>();
-    for (const type of ["gushi-ma", "macd-kdj-momentum"] as const) {
+    for (const type of ["gushi-ma", "macd-kdj-momentum", "ou-mean-reversion"] as const) {
       const instance = this.strategyInstances.find((item) => item.enabled && item.type === type && item.symbol === symbol && item.interval === interval);
       if (instance) {
         runningTypes.add(type);
@@ -703,6 +765,11 @@ export class DashboardRuntime {
           leverage: instance.leverage,
           stopLossPct: instance.stopLossPct,
           trailingStopPct: instance.trailingStopPct,
+          ouLookbackBars: instance.ouLookbackBars,
+          ouEntryZ: instance.ouEntryZ,
+          ouExitZ: instance.ouExitZ,
+          ouMaxHalfLifeBars: instance.ouMaxHalfLifeBars,
+          kalmanSmoothing: instance.kalmanSmoothing,
         });
       } else {
         this.trader.setStrategyParams(type, null);
@@ -763,6 +830,7 @@ export class DashboardRuntime {
       initialCapital?: unknown; feeRate?: unknown; slippageRate?: unknown;
       trialCount?: unknown;
       mathRisk?: { garchEnabled?: unknown; kellyEnabled?: unknown; varEnabled?: unknown };
+      kalmanFilter?: unknown;
     };
     const instance = this.strategyInstances.find((item) => item.id === parsed.instanceId);
     if (!instance) throw new Error("策略实例不存在，请刷新策略列表后重试");
@@ -829,6 +897,8 @@ export class DashboardRuntime {
       ...(parsed.feeRate !== undefined ? { feeRate: Number(parsed.feeRate) } : {}),
       ...(parsed.slippageRate !== undefined ? { slippageRate: Number(parsed.slippageRate) } : {}),
       ...(parsed.trialCount !== undefined ? { trialCount: Number(parsed.trialCount) } : {}),
+      // 卡尔曼信号平滑：弹窗勾选为准，未传跟随该实例的开关（默认关，策略无关）。
+      kalmanFilter: boolOr(parsed.kalmanFilter, instance.kalmanSmoothing),
       mathRisk: {
         garchEnabled: boolOr(parsed.mathRisk?.garchEnabled, this.globalSettings.garchEnabled),
         garchTargetVolPct: this.globalSettings.garchTargetVolPct,
@@ -1048,6 +1118,7 @@ export class DashboardRuntime {
     const summaries = [
       { id: "gushi-ma", name: "葛氏八法则 · MA 趋势", category: "趋势" },
       { id: "macd-kdj-momentum", name: "MACD + KDJ 动量策略", category: "动量" },
+      { id: "ou-mean-reversion", name: "OU 均值回归 · 震荡", category: "均值回归" },
     ] as const;
     return summaries.map((definition) => {
       const evaluation = status.strategyEvaluations[definition.id];

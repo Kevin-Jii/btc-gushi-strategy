@@ -1,14 +1,14 @@
 /**
  * 数学风控单元测试：评价指标抽查、GARCH 只降不升、Kelly 样本门槛、
  * VaR 预检拦截、DSR 随尝试次数打折。独立运行：
- *   npx tsx src/risk/math-risk.test.ts
+ *   npx tsx src/math-models/math-risk.test.ts
  * 已并入 npm test。断言验口径与不变量，指标抽查用可手算的合成序列。
  */
 import assert from "node:assert/strict";
 import {
   BacktestMetrics, EntrySizer, GarchVolatility, HistoricalVar, KellySizer, Stats,
   type MathRiskSettings,
-} from "./math-risk.js";
+} from "./index.js";
 
 const baseSettings: MathRiskSettings = {
   garchEnabled: false, garchTargetVolPct: 60, garchLookbackBars: 250,

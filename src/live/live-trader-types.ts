@@ -8,11 +8,11 @@ import type { StrategyEvaluation } from "../strategies/strategy.js";
 import type { AiReviewInput, AiValidation } from "../ai/ai-types.js";
 import type { LangChainAdvisor } from "../ai/langchain-advisor.js";
 
-/** 策略标识：葛氏主策略与 MACD/KDJ 动量策略。 */
-export type LiveStrategyId = "gushi-ma" | "macd-kdj-momentum";
+/** 策略标识：葛氏 / MACD+KDJ / OU 均值回归。 */
+export type LiveStrategyId = "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion";
 
 export interface LiveTraderAction {
-  strategyId: "gushi-ma" | "macd-kdj-momentum";
+  strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion";
   exchangeOrderId: string;
   side: "BUY" | "SELL";
   quantity: number;
@@ -36,9 +36,9 @@ export interface LiveTraderStatus {
   recentCandles: Candle[];
   aiValidation: AiValidation | null;
   aiHistory: AiValidation[];
-  enabledStrategyIds: Array<"gushi-ma" | "macd-kdj-momentum">;
-  positionStrategyId: "gushi-ma" | "macd-kdj-momentum" | null;
-  strategyEvaluations: Partial<Record<"gushi-ma" | "macd-kdj-momentum", StrategyEvaluation>>;
+  enabledStrategyIds: Array<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion">;
+  positionStrategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | null;
+  strategyEvaluations: Partial<Record<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", StrategyEvaluation>>;
 }
 
 export interface LiveTraderOptions {
@@ -67,6 +67,6 @@ export interface LiveTraderOptions {
    * 某策略已平仓交易保证金收益率（升序，净盈亏/保证金）：Kelly 上限样本。
    * 由仪表盘按历史订单计算；未提供时 Kelly 样本为 0（不约束并明示）。
    */
-  getStrategyTradeReturns?: (strategyId: "gushi-ma" | "macd-kdj-momentum") => number[];
+  getStrategyTradeReturns?: (strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion") => number[];
 }
 

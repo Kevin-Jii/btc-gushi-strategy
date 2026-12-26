@@ -169,6 +169,48 @@ export interface DashboardState {
       /** 标的单根 99% VaR / CVaR（%），样本不足为 null。 */
       var99Pct: number | null;
       cvar99Pct: number | null;
+      /** EVT 尾部风险（只展示不拦截）：GPD 外推 99.9% 量级，样本不足为 null。 */
+      evt: {
+        samples: number;
+        exceedances: number;
+        thresholdPct: number;
+        shapeXi: number;
+        var99Pct: number;
+        var999Pct: number;
+        cvar999Pct: number;
+        maxObservedLossPct: number;
+      } | null;
+      /** 卡尔曼滤波展示读数：近 300 根已收盘 K 线重放同一滤波器（只展示，不改信号状态）。 */
+      kalman: {
+        /** 参与重放的已收盘 K 线根数。 */
+        bars: number;
+        /** 平滑趋势价（exp(level)）；样本不足为 null。 */
+        filteredClose: number | null;
+        /** 最新已收盘价。 */
+        latestClose: number | null;
+        /** 现价相对平滑价偏离 %（正=现价在趋势上方）。 */
+        deviationPct: number | null;
+        /** 趋势斜率（%/根，正=上行）；样本不足为 null。 */
+        slopePctPerBar: number | null;
+      };
+      /** OU 均值回归展示读数：按 OU 实例参数评估当前标的（只展示，不下单）。 */
+      ou: {
+        /** 评估所用 OU 实例名；无 OU 实例时用默认参数并明示。 */
+        instanceName: string;
+        lookbackBars: number;
+        entryZ: number;
+        exitZ: number;
+        maxHalfLifeBars: number;
+        /** 当前 z / 上一根 z；数据不足窗口为 null。 */
+        zScore: number | null;
+        prevZScore: number | null;
+        /** 估计半衰期（根）；AR 系数不在 (0,1) 或数据不足为 null。 */
+        halfLifeBars: number | null;
+        meanReverting: boolean | null;
+        buy: boolean | null;
+        sell: boolean | null;
+        reason: string;
+      };
       kelly: Array<{
         strategyId: string;
         samples: number;
