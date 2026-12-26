@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool, type PoolConfig } from "pg";
 import type { AiReviewQuery, PersistedAiReview, PersistedAiReviewRecord, PersistedOrder, PersistedTradeOutcomeReview, OrderQuery, StrategyMonitorSnapshot, StrategyPerformance, TradingPersistence } from "./persistence-types.js";
+import { StrategyInstanceModel, type StrategyInstance } from "../strategies/strategy-instance.js";
 
 
 export class PostgresRepository implements TradingPersistence {
@@ -151,6 +152,59 @@ export class PostgresRepository implements TradingPersistence {
       realizedProfit: PostgresRepository.finiteNumber(row.realized_profit),
       realizedProfitPercent: PostgresRepository.finiteNumber(row.realized_profit_percent),
       completedTrades: PostgresRepository.finiteNumber(row.completed_trades) }));
+  }
+
+  /** 读取全部策略实例（策略页配置）；坏数据行经模型校验跳过，不让整表不可用。 */
+  public async loadStrategyInstances(): Promise<StrategyInstance[]> {
+    const result = await this.pool.query(`SELECT * FROM strategy_instances ORDER BY builtin DESC, created_at ASC`);
+    return result.rows
+      .map((row) => StrategyInstanceModel.fromStored({
+        id: row.id,
+        name: row.name,
+        type: row.strategy_type,
+        symbol: row.symbol,
+        interval: row.candle_interval,
+        enabled: row.enabled,
+        positionFraction: PostgresRepository.finiteNumber(row.position_fraction),
+        leverage: Number(row.leverage),
+        stopLossPct: PostgresRepository.finiteNumber(row.stop_loss_pct),
+        trailingStopPct: PostgresRepository.finiteNumber(row.trailing_stop_pct),
+        builtin: row.builtin,
+        createdAt: new Date(row.created_at).getTime(),
+        updatedAt: new Date(row.updated_at).getTime(),
+      }))
+      .filter((item): item is StrategyInstance => item !== null);
+  }
+
+  /** 保存策略实例（按 id upsert，新增与编辑同一入口）。 */
+  public async saveStrategyInstance(instance: StrategyInstance): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO strategy_instances (
+        id, name, strategy_type, symbol, candle_interval, enabled,
+        position_fraction, leverage, stop_loss_pct, trailing_stop_pct,
+        builtin, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+      ON CONFLICT (id) DO UPDATE SET
+        name = EXCLUDED.name,
+        strategy_type = EXCLUDED.strategy_type,
+        symbol = EXCLUDED.symbol,
+        candle_interval = EXCLUDED.candle_interval,
+        enabled = EXCLUDED.enabled,
+        position_fraction = EXCLUDED.position_fraction,
+        leverage = EXCLUDED.leverage,
+        stop_loss_pct = EXCLUDED.stop_loss_pct,
+        trailing_stop_pct = EXCLUDED.trailing_stop_pct,
+        builtin = EXCLUDED.builtin,
+        updated_at = EXCLUDED.updated_at`,
+      [instance.id, instance.name, instance.type, instance.symbol, instance.interval, instance.enabled,
+        instance.positionFraction, instance.leverage, instance.stopLossPct, instance.trailingStopPct,
+        instance.builtin, new Date(instance.createdAt), new Date(instance.updatedAt)],
+    );
+  }
+
+  /** 删除策略实例；内置实例的删除拦截在上层业务做，这里只执行。 */
+  public async deleteStrategyInstance(id: string): Promise<void> {
+    await this.pool.query(`DELETE FROM strategy_instances WHERE id = $1`, [id]);
   }
 
   public async close(): Promise<void> {

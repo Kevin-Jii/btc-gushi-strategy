@@ -32,7 +32,7 @@ const EMPTY_STATE: DashboardState = {
   account: { balances: [], quoteAsset: "USDT", quoteFree: 0, quoteLocked: 0, baseAsset: "BTC", baseFree: 0, baseLocked: 0, estimatedEquity: 0 },
   position: null, exchangePositions: [], lastAction: null,
   ai: { enabled: false, decisionMode: "advisory", model: "gpt-4o-mini", latest: null, history: [], outcomeReviews: [] },
-  activity: [], strategies: [], orders: [],
+  activity: [], strategies: [], strategyInstances: [], orders: [],
   automation: { enabled: false, strategyIds: [] }, executions: [],
 };
 

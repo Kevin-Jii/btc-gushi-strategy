@@ -431,3 +431,43 @@ tr:last-child td { border-bottom: none; }
 .chart-wrap:fullscreen { background: var(--panel); padding: 12px; }
 /* 全屏时舞台 flex 吃满剩余高度，chart-box 绝对定位 inset:0 自动跟随 */
 .chart-wrap:fullscreen .chart-canvas-stage { min-height: 0; }
+
+/* 策略页：工具条、实例表格、启停开关与新增/编辑弹窗。
+   口径与全站一致：扁平、1px 分隔、6px 圆角、数字等宽，颜色只表状态语义。 */
+.strategy-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.strategy-toolbar-title { font-size: 15px; font-weight: 600; }
+.badge.strategy-running { color: var(--up); border-color: var(--up); }
+.badge.strategy-waiting { color: var(--warn); border-color: var(--warn); }
+.strategy-table { min-width: 920px; }
+.strategy-table td { vertical-align: top; padding-top: 8px; padding-bottom: 8px; }
+.strategy-name { font-weight: 600; white-space: normal; word-break: break-word; }
+.strategy-reason { white-space: normal; word-break: break-word; margin-top: 2px; }
+.strategy-actions { gap: 6px; flex-wrap: nowrap; }
+.strategy-btn { padding: 4px 10px; font-size: 12px; }
+.btn.danger-text { color: var(--down); }
+.strategy-switch {
+  width: 36px; height: 20px; flex: none; border-radius: 999px; padding: 2px;
+  border: 1px solid var(--border); background: var(--panel-2);
+  display: inline-flex; align-items: center; cursor: pointer; transition: background .15s;
+}
+.strategy-switch .strategy-switch-knob {
+  width: 14px; height: 14px; border-radius: 50%; background: var(--text-3);
+  transition: transform .15s, background .15s;
+}
+.strategy-switch.on { background: var(--up); border-color: transparent; }
+.strategy-switch.on .strategy-switch-knob { transform: translateX(16px); background: #fff; }
+.strategy-switch:disabled { opacity: .5; cursor: wait; }
+.strategy-modal-backdrop {
+  position: fixed; inset: 0; z-index: 40; display: grid; place-items: center;
+  padding: 20px; background: rgba(0, 0, 0, .45);
+}
+.strategy-modal {
+  width: min(560px, 100%); max-height: calc(100dvh - 40px); overflow-y: auto;
+  padding: 16px; display: grid; gap: 14px; border-radius: 6px;
+}
+.strategy-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.strategy-form-grid .symbol-selector { width: 100%; }
+.strategy-form-error { color: var(--down); font-size: 13px; word-break: break-word; }
+@media (max-width: 640px) {
+  .strategy-form-grid { grid-template-columns: 1fr; }
+}

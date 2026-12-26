@@ -121,3 +121,13 @@ LANGCHAIN_MODEL=gpt-4o-mini
 
 没有 API Key、AI 未启用、模型请求失败或返回 HOLD 时，原有策略继续运行；模型异常会以 HOLD 和 UNCERTAIN
 记录在审核历史中。`LANGCHAIN_MIN_INTERVAL_MS` 默认 15 分钟，用于限制模型调用频率。
+
+## 策略页与策略实例
+
+策略页可新增/编辑/启停/删除策略实例（葛氏或 MACD+KDJ，标的走 OKX 查询，
+含周期、仓位比例、杠杆与止损参数），实例存 PostgreSQL `strategy_instances`
+表，未启用 PostgreSQL 时存 `data/strategy-instances.json`。
+执行引擎同一时刻只订阅一个标的+周期：只有已启用且标的+周期与当前图表
+一致的实例真正运行，其余明确显示未运行原因。内置葛氏与 MACD+KDJ
+默认实例不可删除，只能停用。下单密码已移除；`DASHBOARD_TOKEN` 与
+`OKX_LIVE_CONFIRM` 仍保留。

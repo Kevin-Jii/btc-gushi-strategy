@@ -5,6 +5,25 @@ import type { AccountBalance, ExchangePosition, SpotInstrument } from "../exchan
 import type { Candle, Position } from "../data/types.js";
 import type { LiveTraderAction } from "../live/live-trader.js";
 import type { AiDecisionMode, AiTradeOutcomeReview, AiValidation } from "../ai/ai-types.js";
+import type { StrategyInstance } from "../strategies/strategy-instance.js";
+
+export type { StrategyInstance } from "../strategies/strategy-instance.js";
+
+/**
+ * 策略实例的页面视图：配置 + 运行状态 + 当前信号 + 近期绩效。
+ * running 只在实例已启用且标的+周期与当前图表一致时为 true；
+ * 绩效按策略类型汇总（订单按类型归因），新实例与同类型共享同一绩效口径。
+ */
+export interface StrategyInstanceView extends StrategyInstance {
+  running: boolean;
+  /** 未运行原因（未启用/标的周期不一致），运行中为 null，页面直接展示不猜。 */
+  notRunningReason: string | null;
+  buySignal: string | null;
+  sellSignal: string | null;
+  profit: number;
+  profitPercent: number;
+  orderCount: number;
+}
 
 export interface StrategyDashboardSummary {
   id: string;
@@ -123,6 +142,8 @@ export interface DashboardState {
   };
   activity: DashboardActivity[];
   strategies: StrategyDashboardSummary[];
+  /** 策略页实例列表（新增/编辑/启停的对象），与 strategies 类型摘要并存。 */
+  strategyInstances: StrategyInstanceView[];
   orders: DashboardOrder[];
   automation: {
     enabled: boolean;

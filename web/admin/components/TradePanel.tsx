@@ -1,14 +1,13 @@
 /**
  * TradePanel —— 手动交易面板（开多 / 平仓）。
- * 职责：收集策略、周期、杠杆、保证金、张数与交易密码，
+ * 职责：收集策略、周期、杠杆、保证金与张数，
  * 先走 /api/trade-review 做 AI 仓位审核，审核通过后才允许 /api/trade 下单；
- * 平仓单独走卖出流程并要求输入确认密码。
+ * 平仓单独走卖出流程，二次确认防误触。下单密码已移除。
  * 协作：接口调用全部经 services/ApiClient；下单结果由后端状态推送（WS）回流展示，
  * 本组件不乐观更新持仓，避免与交易所真实状态不一致。
  *
  * 安全口径（与旧终端一致，不可放宽）：
  * - AI 审核改动了推荐参数时，必须让用户确认新参数后重新审核，不能直接下单；
- * - 交易密码只存在组件内存，提交后立即清空，不落 localStorage。
  */
 import { Component } from "react";
 import type { ReactElement } from "react";
@@ -28,7 +27,6 @@ interface TradePanelState {
   leverage: string;
   marginAmount: string;
   contracts: string;
-  tradePassword: string;
   /** AI 审核是否已通过且参数未被改动；参数一改就作废，必须重新审核。 */
   reviewed: boolean;
   reviewText: string;
@@ -49,7 +47,6 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
       leverage: "3",
       marginAmount: "10",
       contracts: "",
-      tradePassword: "",
       reviewed: false,
       reviewText: "",
       submitting: false,
@@ -103,12 +100,12 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
     }
   };
 
-  /** 确认开多：仅审核通过后可点；成功后清空密码与审核状态，结果等 WS 推送确认。 */
+  /** 确认开多：仅审核通过后可点；成功后清空审核状态，结果等 WS 推送确认。 */
   private buy = async (): Promise<void> => {
     this.setState({ submitting: true });
     try {
-      await this.props.api.trade({ side: "BUY", tradePassword: this.state.tradePassword, ...this.payload() });
-      this.setState({ reviewed: false, tradePassword: "", reviewText: "下单请求已提交，等待交易所确认（见持仓与活动）" });
+      await this.props.api.trade({ side: "BUY", ...this.payload() });
+      this.setState({ reviewed: false, reviewText: "下单请求已提交，等待交易所确认（见持仓与活动）" });
     } catch (error) {
       window.alert(error instanceof Error ? error.message : "下单失败");
     } finally {
@@ -116,12 +113,11 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
     }
   };
 
-  /** 平仓卖出：二次密码确认，防止误触；不走 AI 审核，退出永远优先。 */
+  /** 平仓卖出：二次确认防误触；不走 AI 审核，退出永远优先。 */
   private sell = async (): Promise<void> => {
-    const password = window.prompt("请输入平仓确认密码");
-    if (!password) return;
+    if (!window.confirm("确认平仓卖出当前持仓？（真实资金）")) return;
     try {
-      await this.props.api.trade({ side: "SELL", tradePassword: password, ...this.payload() });
+      await this.props.api.trade({ side: "SELL", ...this.payload() });
     } catch (error) {
       window.alert(error instanceof Error ? error.message : "卖出失败");
     }
@@ -164,14 +160,10 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
               <input className="input" inputMode="decimal" value={s.contracts} onChange={(e) => this.updateField("contracts", e.target.value)} placeholder="留空按保证金换算" />
             </div>
           </div>
-          <div className="field">
-            <label>交易密码</label>
-            <input className="input" type="password" value={s.tradePassword} onChange={(e) => this.setState({ tradePassword: e.target.value })} autoComplete="off" />
-          </div>
           {s.reviewText && <div className="small muted">{s.reviewText}</div>}
           <div className="row">
             <button className="btn" disabled={s.submitting} onClick={() => void this.review()}>AI 仓位审核</button>
-            <button className="btn success" disabled={s.submitting || !s.reviewed || !s.tradePassword} onClick={() => void this.buy()}>确认开多（真实资金）</button>
+            <button className="btn success" disabled={s.submitting || !s.reviewed} onClick={() => void this.buy()}>确认开多（真实资金）</button>
             <button className="btn danger" disabled={s.submitting} onClick={() => void this.sell()}>平仓卖出</button>
           </div>
           <div className="small muted">

@@ -46,6 +46,11 @@ export class LiveTrader {
   private manualReviewResult: AiValidation | null = null;
   private automationEnabled = false;
   private readonly enabledStrategyIds = new Set<"gushi-ma" | "macd-kdj-momentum">();
+  /**
+   * 当前运行实例的执行参数（仓位比例/杠杆/止损），由仪表盘按启用实例下发。
+   * 未下发时全部回退全局配置，默认实例参数与全局一致，行为不回退。
+   */
+  private readonly strategyParams: Partial<Record<"gushi-ma" | "macd-kdj-momentum", { positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number }>> = {};
   private readonly strategyEvaluations: Partial<Record<"gushi-ma" | "macd-kdj-momentum", StrategyEvaluation>> = {};
   private positionStrategyId: "gushi-ma" | "macd-kdj-momentum" | null = null;
   private readonly tradeLock = new TradeLock();
@@ -172,6 +177,14 @@ export class LiveTrader {
     this.emitUpdate();
   }
   public setAutomationEnabled(enabled: boolean): void { this.setAutomationStrategies(enabled ? ["gushi-ma"] : []); }
+  /**
+   * 下发某策略类型当前运行实例的执行参数；传 null 清除并回退全局配置。
+   * 只影响之后的自动入场与持仓止损评估，不改已开仓位的入场价/数量。
+   */
+  public setStrategyParams(strategyId: "gushi-ma" | "macd-kdj-momentum", params: { positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number } | null): void {
+    if (params) this.strategyParams[strategyId] = params;
+    else delete this.strategyParams[strategyId];
+  }
   public get quoteAsset(): string { return this.currentQuoteAsset; }
 
   /** 手动交易入口，供受控 Dashboard 操作使用。 */
@@ -359,7 +372,7 @@ export class LiveTrader {
         logger.info(`AI 未放行 ${entryStrategyId} 本次策略入场`);
         return;
       }
-      await this.openPosition(candle.close, entryEvaluation.signal.buy, undefined, this.options.autoLeverage ?? 3, undefined, entryStrategyId);
+      await this.openPosition(candle.close, entryEvaluation.signal.buy, undefined, this.strategyParams[entryStrategyId]?.leverage ?? this.options.autoLeverage ?? 3, undefined, entryStrategyId);
     });
   }
 
@@ -397,7 +410,7 @@ export class LiveTrader {
     const balances = await this.client.getBalances();
     const quote = balances.find((balance) => balance.asset === this.currentQuoteAsset);
     // quoteAmount 语义：永续=保证金（名义=保证金×杠杆，由 marketBuy 换算），现货=花费金额。
-    const quoteAmount = manualMarginAmount !== undefined ? manualMarginAmount : (quote?.free ?? 0) * this.options.positionFraction;
+    const quoteAmount = manualMarginAmount !== undefined ? manualMarginAmount : (quote?.free ?? 0) * (this.strategyParams[strategyId]?.positionFraction ?? this.options.positionFraction);
     if (manualMarginAmount !== undefined && manualMarginAmount > (quote?.free ?? 0)) throw new Error(`保证金超过可用 ${this.currentQuoteAsset}：${manualMarginAmount}`);
     if (leverage && this.client.setLeverage) await this.client.setLeverage(this.currentSymbol, leverage);
     const fill = await this.executor.buyWithQuote(quoteAmount, leverage, contracts);
@@ -422,7 +435,12 @@ export class LiveTrader {
       if (activated && candle.low <= trailingStop) return "MACD-KDJ ATR 移动止损";
       return null;
     }
-    const riskExit = evaluateRiskExit(candle, this.position, this.options.config);
+    // 止损参数优先取持仓所属实例的配置，未下发时用全局策略配置。
+    const params = this.positionStrategyId ? this.strategyParams[this.positionStrategyId] : undefined;
+    const riskConfig = params
+      ? { ...this.options.config, stopLossPct: params.stopLossPct, trailingStopPct: params.trailingStopPct }
+      : this.options.config;
+    const riskExit = evaluateRiskExit(candle, this.position, riskConfig);
     return riskExit?.reason ?? null;
   }
 

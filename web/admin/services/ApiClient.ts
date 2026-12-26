@@ -52,12 +52,39 @@ export class ApiClient {
     return this.post("/api/trade-review", payload);
   }
 
-  public trade(payload: TradePayload & { side: "BUY" | "SELL"; tradePassword: string }): Promise<unknown> {
+  /** 手动下单（下单密码已移除，AI 审核指纹仍由后端核对）。 */
+  public trade(payload: TradePayload & { side: "BUY" | "SELL" }): Promise<unknown> {
     return this.post("/api/trade", payload);
   }
 
-  public setAutomation(strategyIds: string[], password: string): Promise<unknown> {
-    return this.post("/api/automation", { strategyIds, password });
+  /** 兼容旧自动执行开关：按策略类型启停默认实例。 */
+  public setAutomation(strategyIds: string[]): Promise<DashboardState> {
+    return this.post("/api/automation", { strategyIds });
+  }
+
+  /** 新增策略实例，默认停用，返回最新状态。 */
+  public createStrategyInstance(input: StrategyInstanceInput): Promise<DashboardState> {
+    return this.post("/api/strategy-instances", input);
+  }
+
+  /** 编辑策略实例参数（类型不可改）。 */
+  public updateStrategyInstance(id: string, input: StrategyInstanceInput): Promise<DashboardState> {
+    return this.post("/api/strategy-instances/update", { id, ...input });
+  }
+
+  /** 启用/停用单个策略实例。 */
+  public toggleStrategyInstance(id: string, enabled: boolean): Promise<DashboardState> {
+    return this.post("/api/strategy-instances/toggle", { id, enabled });
+  }
+
+  /** 删除策略实例（内置默认实例后端会拒绝）。 */
+  public deleteStrategyInstance(id: string): Promise<DashboardState> {
+    return this.post("/api/strategy-instances/delete", { id });
+  }
+
+  /** 全部暂停：停用所有实例，不影响已有持仓止损。 */
+  public pauseAllStrategyInstances(): Promise<DashboardState> {
+    return this.post("/api/strategy-instances/pause-all", {});
   }
 
   public aiReview(analysisType: string): Promise<unknown> {
@@ -75,4 +102,16 @@ export interface TradePayload {
   leverage: number;
   marginAmount: number;
   contracts?: number;
+}
+
+/** 策略实例表单参数，与后端 StrategyInstanceInput 同口径。 */
+export interface StrategyInstanceInput {
+  name: string;
+  type: "gushi-ma" | "macd-kdj-momentum";
+  symbol: string;
+  interval: string;
+  positionFraction: number;
+  leverage: number;
+  stopLossPct: number;
+  trailingStopPct: number;
 }

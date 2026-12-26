@@ -3,7 +3,6 @@
  * 维护账户/订单/活动/绩效等仪表盘状态，并向 WebSocket 客户端广播。
  * 只做状态聚合与转发，交易决策仍在 LiveTrader 与策略层，此处不下单逻辑。
  */
-import crypto from "node:crypto";
 import { WebSocket } from "ws";
 import { createStrategyConfig } from "../config/strategy.config.js";
 import { loadCandlesFromCsvContent } from "../data/market-data.js";
@@ -11,17 +10,19 @@ import { runBacktest } from "../backtest/backtest-engine.js";
 import type { AccountBalance } from "../exchange/trading-types.js";
 import { LiveTrader } from "../live/live-trader.js";
 import type { LiveTraderAction, LiveTraderStatus } from "../live/live-trader.js";
-import type { DashboardActivity, DashboardOrder, DashboardState, StrategyDashboardSummary } from "./dashboard-types.js";
+import type { DashboardActivity, DashboardOrder, DashboardState, StrategyDashboardSummary, StrategyInstanceView } from "./dashboard-types.js";
 import { logger } from "../utils/logger.js";
 import { createPlatformRuntime, type PlatformRuntime } from "../exchange/platform-factory.js";
 import { createLangChainAdvisorConfig, LangChainAdvisor } from "../ai/langchain-advisor.js";
 import { createPostgresRepository, PostgresRepository } from "../persistence/postgres-repository.js";
 import type { PersistedAiReviewRecord, PersistedOrder, StrategyPerformance } from "../persistence/persistence-types.js";
 import { DashboardHttp } from "./dashboard-http.js";
+import { StrategyInstanceModel, type StrategyInstance, type StrategyType } from "../strategies/strategy-instance.js";
+import { StrategyInstanceStore } from "../persistence/strategy-instance-store.js";
 
 /**
  * 仪表盘运行时：构造时装配各子系统，start() 后开始行情/账户刷新与广播。
- * 手动交易入口在此做交易密码校验与 AI 审核指纹核对，再转发 LiveTrader 串行锁执行。
+ * 手动交易入口在此做 AI 审核指纹核对，再转发 LiveTrader 串行锁执行（下单密码已移除）。
  */
 export class DashboardRuntime {
   private balances: AccountBalance[] = [];
@@ -68,11 +69,15 @@ export class DashboardRuntime {
   private outcomeReviews: Array<import("../persistence/persistence-types.js").PersistedTradeOutcomeReview> = [];
   private pendingManualReview: { fingerprint: string; reviewedAt: number } | null = null;
   private enabledStrategyIds = new Set<string>();
+  /** 策略实例列表（策略页新增/编辑/启停）；启动时从存储加载，空则种默认实例。 */
+  private strategyInstances: StrategyInstance[] = [];
+  private readonly instanceStore: StrategyInstanceStore;
 
   public constructor() {
     this.runtime = createPlatformRuntime(process.env, createStrategyConfig());
     this.aiAdvisor = new LangChainAdvisor(createLangChainAdvisorConfig(process.env));
     this.repository = createPostgresRepository(process.env);
+    this.instanceStore = new StrategyInstanceStore(this.repository);
     this.trader = new LiveTrader(this.runtime.client, {
       config: this.runtime.config.strategy,
       symbol: this.runtime.symbol,
@@ -162,12 +167,14 @@ export class DashboardRuntime {
     if (this.repositoryInitialized) return;
     if (this.repository) {
       await this.repository.initialize();
+      await this.loadStrategyInstances();
       const [orders] = await Promise.all([this.repository.loadRecentOrders(100), this.refreshPerformance()]);
       this.orders = orders.map((order, index) => this.toDashboardOrder(order, index));
       this.outcomeReviews = await this.repository.loadTradeOutcomeReviews(20);
       logger.info(`PostgreSQL 已连接，加载 ${orders.length} 条历史订单`);
     } else {
-      logger.warn("PostgreSQL 持久化已通过 POSTGRES_ENABLED=false 关闭");
+      logger.warn("PostgreSQL 持久化已通过 POSTGRES_ENABLED=false 关闭，策略实例改存 data/strategy-instances.json");
+      await this.loadStrategyInstances();
     }
     this.repositoryInitialized = true;
   }
@@ -316,6 +323,7 @@ export class DashboardRuntime {
       },
       activity: this.activity,
       strategies: this.strategySummaries(status),
+      strategyInstances: this.strategyInstanceViews(status),
       orders: this.orders,
       automation: { enabled: this.enabledStrategyIds.size > 0, strategyIds: [...this.enabledStrategyIds] },
       executions: this.strategyExecutions(status),
@@ -367,10 +375,14 @@ export class DashboardRuntime {
     if (!interval) throw new Error("缺少 interval 参数");
     // 与后台重试共用生命周期队列；合法性由 LiveTrader/ChartInterval 统一校验。
     await this.enqueueLifecycle(async () => {
+      // 先按目标周期重算运行实例再切换：否则 MACD+KDJ 在跑时切到非 5m/15m
+      // 会被引擎守卫拒绝；切换失败则恢复原运行集合。
+      this.refreshAutomationFromInstances(this.trader.symbol, interval);
       try {
         await this.trader.switchInterval(interval);
         this.markReadyIfTraderStarted();
       } catch (error) {
+        this.refreshAutomationFromInstances();
         this.scheduleRetryIfTraderStopped(error);
         throw error;
       }
@@ -386,26 +398,192 @@ export class DashboardRuntime {
     });
   }
 
-  public configureAutomation(body: string): DashboardState {
-    const parsed = JSON.parse(body) as { strategyIds?: unknown; password?: unknown; enabled?: unknown };
-    const strategyIds = Array.isArray(parsed.strategyIds) ? [...new Set(parsed.strategyIds.filter((id): id is string => id === "gushi-ma" || id === "macd-kdj-momentum"))] : [];
-    this.verifyTradePassword(parsed.password);
-    if (strategyIds.length === 0) {
-      this.enabledStrategyIds.clear();
-      this.trader.setAutomationEnabled(false);
-      this.addActivity({ type: "system", title: "策略自动交易已暂停", detail: "所有策略均已停止接受新入场" });
-      return this.state();
+  /**
+   * 兼容旧自动执行接口：按策略类型启停对应默认实例，再同步到执行引擎。
+   * 策略页新入口走实例级启停（setStrategyInstanceEnabled），两者共用同一同步口径。
+   * 下单密码已移除，此处不再校验任何密码。
+   */
+  public async configureAutomation(body: string): Promise<DashboardState> {
+    const parsed = JSON.parse(body) as { strategyIds?: unknown; enabled?: unknown };
+    const strategyIds = Array.isArray(parsed.strategyIds) ? [...new Set(parsed.strategyIds.filter((id): id is StrategyType => id === "gushi-ma" || id === "macd-kdj-momentum"))] : [];
+    if (strategyIds.length > 0) {
+      if (strategyIds.includes("macd-kdj-momentum") && this.runtime.config.instrumentType !== "SWAP") throw new Error("MACD + KDJ 策略必须使用 OKX 永续合约（OKX_INSTRUMENT_TYPE=SWAP）");
+      this.assertTradingReady();
+      if (strategyIds.includes("macd-kdj-momentum") && !["5m", "15m"].includes(this.runtime.client.interval ?? this.runtime.interval)) throw new Error("MACD + KDJ 策略只支持 5m 或 15m，请先切换周期");
     }
-    if (strategyIds.includes("macd-kdj-momentum") && this.runtime.config.instrumentType !== "SWAP") throw new Error("MACD + KDJ 策略必须使用 OKX 永续合约（OKX_INSTRUMENT_TYPE=SWAP）");
-    this.assertTradingReady();
-    const supported = new Set(["gushi-ma", "macd-kdj-momentum"]);
-    const unsupported = strategyIds.filter((id) => !supported.has(id));
-    if (unsupported.length > 0) throw new Error(`未知或不可执行策略：${unsupported.join(", ")}`);
-    if (strategyIds.includes("macd-kdj-momentum") && !["5m", "15m"].includes(this.runtime.client.interval ?? this.runtime.interval)) throw new Error("MACD + KDJ 策略只支持 5m 或 15m，请先切换周期");
-    this.enabledStrategyIds = new Set(strategyIds);
-    this.trader.setAutomationStrategies(strategyIds as Array<"gushi-ma" | "macd-kdj-momentum">);
-    this.addActivity({ type: "system", title: "策略自动交易已启动", detail: `${strategyIds.join(", ")} · ${this.trader.symbol} · AI 审核入场，策略条件平仓` });
+    // 启停落到默认实例上并持久化，重启后开关状态不丢。
+    for (const instance of this.strategyInstances) {
+      if (!instance.builtin) continue;
+      const nextEnabled = strategyIds.includes(instance.type);
+      if (instance.enabled !== nextEnabled) {
+        instance.enabled = nextEnabled;
+        instance.updatedAt = Date.now();
+        await this.instanceStore.save(instance);
+      }
+    }
+    this.refreshAutomationFromInstances();
+    this.addActivity(strategyIds.length === 0
+      ? { type: "system", title: "策略自动交易已暂停", detail: "所有策略均已停止接受新入场" }
+      : { type: "system", title: "策略自动交易已启动", detail: `${strategyIds.join(", ")} · ${this.trader.symbol} · AI 审核入场，策略条件平仓` });
     return this.state();
+  }
+
+  /** 新增策略实例：参数校验 + 标的必须在 OKX 可交易列表内，保存后默认停用，由用户手动启用。 */
+  public async createStrategyInstance(body: string): Promise<DashboardState> {
+    const input = StrategyInstanceModel.validateInput(JSON.parse(body) as unknown);
+    await this.assertSymbolTradable(input.symbol);
+    const now = Date.now();
+    const instance: StrategyInstance = { ...input, id: StrategyInstanceModel.newId(), enabled: false, builtin: false, createdAt: now, updatedAt: now };
+    await this.instanceStore.save(instance);
+    this.strategyInstances = [...this.strategyInstances, instance];
+    this.addActivity({ type: "system", title: "策略实例已新增", detail: `${instance.name} · ${instance.symbol} · ${instance.interval}（未启用）` });
+    return this.state();
+  }
+
+  /** 编辑策略实例参数；类型不可改（改类型等于新建），标的/周期变更后运行状态按新配置重算。 */
+  public async updateStrategyInstance(body: string): Promise<DashboardState> {
+    const parsed = JSON.parse(body) as { id?: unknown };
+    const instance = this.findInstance(parsed.id);
+    const input = StrategyInstanceModel.validateInput(parsed);
+    if (input.type !== instance.type) throw new Error("策略类型不可修改，如需换类型请新增一条实例");
+    await this.assertSymbolTradable(input.symbol);
+    Object.assign(instance, input, { updatedAt: Date.now() });
+    await this.instanceStore.save(instance);
+    this.refreshAutomationFromInstances();
+    this.addActivity({ type: "system", title: "策略实例已更新", detail: `${instance.name} · ${instance.symbol} · ${instance.interval}` });
+    return this.state();
+  }
+
+  /**
+   * 启用/停用单个实例。启用前拦截同类型+同标的+同周期已有启用实例，
+   * 避免两份参数同时下发引擎互相覆盖；停用永远放行（退出优先）。
+   */
+  public async setStrategyInstanceEnabled(body: string): Promise<DashboardState> {
+    const parsed = JSON.parse(body) as { id?: unknown; enabled?: unknown };
+    const instance = this.findInstance(parsed.id);
+    const enabled = parsed.enabled === true;
+    if (enabled) {
+      this.assertTradingReady();
+      if (instance.type === "macd-kdj-momentum" && this.runtime.config.instrumentType !== "SWAP") throw new Error("MACD + KDJ 策略必须使用 OKX 永续合约（OKX_INSTRUMENT_TYPE=SWAP）");
+      const conflict = this.strategyInstances.find((item) => item.id !== instance.id && item.enabled && item.type === instance.type && item.symbol === instance.symbol && item.interval === instance.interval);
+      if (conflict) throw new Error(`同类型同标的同周期已有启用实例「${conflict.name}」，请先停用它`);
+    }
+    instance.enabled = enabled;
+    instance.updatedAt = Date.now();
+    await this.instanceStore.save(instance);
+    this.refreshAutomationFromInstances();
+    const running = enabled && instance.symbol === this.trader.symbol && instance.interval === (this.runtime.client.interval ?? this.runtime.interval);
+    this.addActivity({ type: "system", title: enabled ? "策略实例已启用" : "策略实例已停用", detail: `${instance.name} · ${instance.symbol} · ${instance.interval}${enabled && !running ? "（与当前标的/周期不一致，暂未运行）" : ""}` });
+    return this.state();
+  }
+
+  /** 删除策略实例；内置默认实例不可删除，只能停用，保证原有行为可恢复。 */
+  public async deleteStrategyInstance(body: string): Promise<DashboardState> {
+    const parsed = JSON.parse(body) as { id?: unknown };
+    const instance = this.findInstance(parsed.id);
+    if (instance.builtin) throw new Error("内置默认实例不可删除，只能停用");
+    await this.instanceStore.remove(instance.id);
+    this.strategyInstances = this.strategyInstances.filter((item) => item.id !== instance.id);
+    this.refreshAutomationFromInstances();
+    this.addActivity({ type: "system", title: "策略实例已删除", detail: `${instance.name} · ${instance.symbol} · ${instance.interval}` });
+    return this.state();
+  }
+
+  /** 全部暂停：策略页全局开关，一键停用所有实例（不影响已有持仓的止损平仓）。 */
+  public async pauseAllStrategyInstances(): Promise<DashboardState> {
+    for (const instance of this.strategyInstances) {
+      if (!instance.enabled) continue;
+      instance.enabled = false;
+      instance.updatedAt = Date.now();
+      await this.instanceStore.save(instance);
+    }
+    this.refreshAutomationFromInstances();
+    this.addActivity({ type: "system", title: "策略自动交易已全部暂停", detail: "所有实例均已停止接受新入场" });
+    return this.state();
+  }
+
+  /** 按 id 找实例，找不到抛明确错误而不是静默忽略。 */
+  private findInstance(id: unknown): StrategyInstance {
+    const instance = typeof id === "string" ? this.strategyInstances.find((item) => item.id === id) : undefined;
+    if (!instance) throw new Error("策略实例不存在，可能已被删除，请刷新页面");
+    return instance;
+  }
+
+  /** 标的必须在 OKX instruments 实时列表内，与币种切换同一校验口径。 */
+  private async assertSymbolTradable(symbol: string): Promise<void> {
+    const instruments = await this.getInstruments();
+    if (!instruments.some((instrument) => instrument.symbol === symbol)) {
+      throw new Error(`标的不在 OKX 可交易列表中：${symbol}（当前为 ${this.runtime.config.instrumentType} / ${this.runtime.quoteAsset} 计价）`);
+    }
+  }
+
+  /**
+   * 启动时加载策略实例；存储为空则种两个默认实例（参数与改造前全局配置一致）。
+   * 加载后立即同步自动执行开关，重启前启用的实例恢复运行（仍受标的/周期一致约束）。
+   */
+  private async loadStrategyInstances(): Promise<void> {
+    this.strategyInstances = await this.instanceStore.loadAll();
+    if (this.strategyInstances.length === 0) {
+      this.strategyInstances = StrategyInstanceModel.defaults({
+        symbol: this.runtime.symbol,
+        interval: this.runtime.interval,
+        positionFraction: this.runtime.positionFraction,
+        leverage: Number(process.env.OKX_AUTO_LEVERAGE ?? 3),
+        stopLossPct: this.runtime.config.strategy.stopLossPct,
+        trailingStopPct: this.runtime.config.strategy.trailingStopPct,
+      });
+      for (const instance of this.strategyInstances) await this.instanceStore.save(instance);
+      logger.info("策略实例存储为空，已种入葛氏与 MACD+KDJ 默认实例");
+    }
+    this.refreshAutomationFromInstances();
+  }
+
+  /**
+   * 把实例开关同步到执行引擎：只有已启用且标的+周期与当前图表一致的实例
+   * 才真正运行（按类型下发仓位/杠杆/止损参数）；其余实例不下发、不假装运行。
+   * 标的/周期切换后也要调用本方法重算。
+   */
+  private refreshAutomationFromInstances(symbol = this.trader.symbol, interval = this.runtime.client.interval ?? this.runtime.interval): void {
+    const runningTypes = new Set<StrategyType>();
+    for (const type of ["gushi-ma", "macd-kdj-momentum"] as const) {
+      const instance = this.strategyInstances.find((item) => item.enabled && item.type === type && item.symbol === symbol && item.interval === interval);
+      if (instance) {
+        runningTypes.add(type);
+        this.trader.setStrategyParams(type, {
+          positionFraction: instance.positionFraction,
+          leverage: instance.leverage,
+          stopLossPct: instance.stopLossPct,
+          trailingStopPct: instance.trailingStopPct,
+        });
+      } else {
+        this.trader.setStrategyParams(type, null);
+      }
+    }
+    this.enabledStrategyIds = new Set(runningTypes);
+    this.trader.setAutomationStrategies([...runningTypes]);
+  }
+
+  /** 组装策略页实例视图：运行状态、未运行原因、当前信号与按类型汇总的绩效。 */
+  private strategyInstanceViews(status: LiveTraderStatus): StrategyInstanceView[] {
+    const currentInterval = this.runtime.client.interval ?? this.runtime.interval;
+    return this.strategyInstances.map((instance) => {
+      const evaluation = status.strategyEvaluations[instance.type];
+      const performance = this.strategyPerformance.get(instance.type);
+      const running = instance.enabled && instance.symbol === this.trader.symbol && instance.interval === currentInterval;
+      const notRunningReason = running ? null
+        : !instance.enabled ? "未启用"
+        : `与当前 ${this.trader.symbol} · ${currentInterval} 不一致，切到该标的/周期后自动运行`;
+      return {
+        ...instance,
+        running,
+        notRunningReason,
+        buySignal: running ? evaluation?.signal.buy ?? null : null,
+        sellSignal: running ? evaluation?.signal.sell ?? null : null,
+        profit: performance?.realizedProfit ?? 0,
+        profitPercent: performance?.realizedProfitPercent ?? 0,
+        orderCount: this.orders.filter((order) => order.strategyId === instance.type).length,
+      };
+    });
   }
 
   public async backtest(body: string): Promise<unknown> {
@@ -436,8 +614,12 @@ export class DashboardRuntime {
       const parsed = JSON.parse(body) as { strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown };
       const input = this.parseManualInput(parsed);
       try {
-        if (input.interval !== (this.runtime.client.interval ?? this.runtime.interval)) await this.trader.switchInterval(input.interval);
+        if (input.interval !== (this.runtime.client.interval ?? this.runtime.interval)) {
+          this.refreshAutomationFromInstances(this.trader.symbol, input.interval);
+          await this.trader.switchInterval(input.interval);
+        }
       } catch (error) {
+        this.refreshAutomationFromInstances();
         this.scheduleRetryIfTraderStopped(error);
         throw error;
       }
@@ -452,17 +634,20 @@ export class DashboardRuntime {
     this.assertTradingReady();
     await this.enqueueLifecycle(async () => {
       this.assertTradingReady();
-      const parsed = JSON.parse(body) as { side?: unknown; strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown; tradePassword?: unknown };
+      const parsed = JSON.parse(body) as { side?: unknown; strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown };
       const side = parsed.side === "BUY" || parsed.side === "SELL" ? parsed.side : null;
       if (!side) throw new Error("交易方向无效");
-      this.verifyTradePassword(parsed.tradePassword);
       if (side === "BUY") {
         if (parsed.strategyId !== "gushi-ma") throw new Error("买入前必须选择有效策略");
         const interval = typeof parsed.interval === "string" ? parsed.interval : "";
         if (!["1h", "1d", "1w", "1M"].includes(interval)) throw new Error("葛氏策略手动交易只支持 1h / 1d / 1w / 1M 周期");
         try {
-          if (interval !== (this.runtime.client.interval ?? this.runtime.interval)) await this.trader.switchInterval(interval);
+          if (interval !== (this.runtime.client.interval ?? this.runtime.interval)) {
+            this.refreshAutomationFromInstances(this.trader.symbol, interval);
+            await this.trader.switchInterval(interval);
+          }
         } catch (error) {
+          this.refreshAutomationFromInstances();
           this.scheduleRetryIfTraderStopped(error);
           throw error;
         }
@@ -475,15 +660,6 @@ export class DashboardRuntime {
     });
   }
 
-  private verifyTradePassword(candidate: unknown): void {
-    const expected = process.env.TRADE_CONFIRM_PASSWORD ?? "";
-    if (!expected) throw new Error("服务端未配置下单确认密码，已阻止交易");
-    if (typeof candidate !== "string" || candidate.length === 0) throw new Error("请输入下单确认密码");
-    const candidateBuffer = Buffer.from(candidate);
-    const expectedBuffer = Buffer.from(expected);
-    const valid = candidateBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(candidateBuffer, expectedBuffer);
-    if (!valid) throw new Error("下单确认密码错误，已阻止交易");
-  }
 
   private parseManualInput(parsed: { strategyId?: unknown; interval?: unknown; leverage?: unknown; marginAmount?: unknown; contracts?: unknown }): { strategyId?: never; interval: string; leverage: number; marginAmount: number; contracts?: number } {
     if (parsed.strategyId !== "gushi-ma") throw new Error("买入前必须选择有效策略");
@@ -508,10 +684,12 @@ export class DashboardRuntime {
       throw new Error(`币种不在 OKX 可交易列表中：${symbol}（当前为 ${this.runtime.config.instrumentType} / ${this.runtime.quoteAsset} 计价）`);
     }
     await this.enqueueLifecycle(async () => {
+      this.refreshAutomationFromInstances(symbol);
       try {
         await this.trader.switchSymbol(symbol);
         this.markReadyIfTraderStarted();
       } catch (error) {
+        this.refreshAutomationFromInstances();
         this.scheduleRetryIfTraderStopped(error);
         throw error;
       }

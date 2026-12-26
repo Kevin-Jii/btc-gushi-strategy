@@ -91,3 +91,21 @@ CREATE TABLE IF NOT EXISTS ai_trade_outcome_reviews (
   UNIQUE (entry_order_id, exit_order_id)
 );
 CREATE INDEX IF NOT EXISTS ai_trade_outcome_strategy_time_idx ON ai_trade_outcome_reviews (strategy_id, reviewed_at DESC);
+
+-- 策略实例：策略页新增/编辑的配置（类型/标的/周期/仓位/杠杆/止损）。
+-- 执行引擎同一时刻只运行与当前标的+周期一致的启用实例，enabled 只代表开关。
+CREATE TABLE IF NOT EXISTS strategy_instances (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  strategy_type TEXT NOT NULL CHECK (strategy_type IN ('gushi-ma', 'macd-kdj-momentum')),
+  symbol TEXT NOT NULL,
+  candle_interval TEXT NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  position_fraction NUMERIC(10, 6) NOT NULL,
+  leverage INTEGER NOT NULL,
+  stop_loss_pct NUMERIC(10, 6) NOT NULL,
+  trailing_stop_pct NUMERIC(10, 6) NOT NULL,
+  builtin BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
