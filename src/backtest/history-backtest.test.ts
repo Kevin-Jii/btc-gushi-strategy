@@ -129,4 +129,15 @@ assert.throws(
   /最高\/最低价/,
 );
 
+// 6) 回测周期可与实例实盘周期不同：结果明示回测周期，实例周期不被改写。
+{
+  const result = HistoryBacktestEngine.run(instance("gushi-ma"), syntheticCandles(400), "okx", { interval: "4h" });
+  assert.equal(result.interval, "4h", "结果应明示所选回测周期");
+  assert.equal(result.instance.interval, "1d", "实例实盘周期不应被回测周期改写");
+  assert.ok(result.methodology.some((line) => line.includes("回测周期 4h") && line.includes("实盘周期 1d")));
+  const csvResult = HistoryBacktestEngine.run(instance("gushi-ma"), syntheticCandles(400), "csv", { interval: "1w" });
+  assert.equal(csvResult.interval, "1w");
+  assert.ok(csvResult.warnings.some((line) => line.includes("未做重采样")), "CSV 应明示按所选周期解读、不重采样");
+}
+
 console.log("history-backtest.test.ts 全部通过");

@@ -111,6 +111,8 @@ export class ApiClient {
 export interface StrategyBacktestInput {
   instanceId: string;
   source: "okx" | "csv";
+  /** 回测周期（4h/1d/1w 等），可与实例实盘周期不同；未传后端用实例周期。 */
+  interval?: string;
   limit?: number;
   startTime?: number;
   endTime?: number;
@@ -124,6 +126,8 @@ export interface StrategyBacktestInput {
 export interface StrategyBacktestResult {
   instance: { id: string; name: string; type: string; symbol: string; interval: string; positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number };
   source: "okx" | "csv";
+  /** 本次回测实际周期，与 instance.interval（实盘周期）可不同。 */
+  interval: string;
   candleCount: number;
   startTime: number;
   endTime: number;

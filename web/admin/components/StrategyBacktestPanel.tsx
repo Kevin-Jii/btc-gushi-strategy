@@ -20,6 +20,8 @@ interface StrategyBacktestPanelProps {
 
 interface StrategyBacktestPanelState {
   source: "okx" | "csv";
+  /** 回测周期：默认实例实盘周期，可改选 4h/1d/1w 等，不改变实盘配置。 */
+  interval: string;
   /** OKX 拉取根数（字符串保存输入，提交时转数字）。 */
   limit: string;
   startDate: string;
@@ -47,15 +49,35 @@ const TYPE_NAMES: Record<StrategyInstanceView["type"], string> = {
  */
 const INTERVAL_MS: Record<string, number> = {
   "1m": 60_000, "5m": 300_000, "15m": 900_000,
-  "1h": 3_600_000, "1d": 86_400_000, "1w": 604_800_000, "1M": 2_592_000_000,
+  "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000, "1w": 604_800_000, "1M": 2_592_000_000,
 };
+
+/**
+ * 回测周期选项：4 小时/一天/一周为主，1h/1M 可选；实例实盘周期不在此列时
+ * （MACD+KDJ 的 5m/15m）渲染时补到最前，保证默认值永远可选。
+ * 与后端 ChartInterval.BACKTEST_SUPPORTED 同口径，非法值后端明确报错。
+ */
+const BACKTEST_INTERVAL_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "1h", label: "1 小时（1h）" },
+  { value: "4h", label: "4 小时（4h）" },
+  { value: "1d", label: "一天（1d）" },
+  { value: "1w", label: "一周（1w）" },
+  { value: "1M", label: "一月（1M）" },
+];
 
 /** 回测至少需要的已收盘 K 线根数（与后端校验一致，MA120 预热）。 */
 const MIN_CANDLES = 130;
 
 export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps, StrategyBacktestPanelState> {
+  public constructor(props: StrategyBacktestPanelProps) {
+    super(props);
+    // 回测周期默认跟实例实盘周期，用户改选只影响本次回测。
+    this.state = { ...this.state, interval: props.instance.interval };
+  }
+
   public state: StrategyBacktestPanelState = {
     source: "okx",
+    interval: "1d",
     limit: "1000",
     startDate: "",
     endDate: "",
@@ -91,7 +113,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
     const start = new Date(s.startDate).getTime();
     const end = s.endDate ? new Date(s.endDate).getTime() : Date.now();
     if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
-    const duration = INTERVAL_MS[this.props.instance.interval] ?? 86_400_000;
+    const duration = INTERVAL_MS[s.interval] ?? 86_400_000;
     return Math.floor((end - start) / duration) + 1;
   }
 
@@ -107,11 +129,11 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
       // 不足 130 根直接拦下并给具体建议，不再白拉一趟只拿到 0 根。
       const estimated = this.estimatedRangeCandles();
       if (estimated !== null && estimated < MIN_CANDLES) {
-        const duration = INTERVAL_MS[this.props.instance.interval] ?? 86_400_000;
+        const duration = INTERVAL_MS[s.interval] ?? 86_400_000;
         const end = s.endDate ? new Date(s.endDate).getTime() : Date.now();
         const suggestedStart = new Date(end - MIN_CANDLES * duration).toLocaleDateString("zh-CN");
         this.setState({
-          error: `所选时间范围按 ${this.props.instance.interval} 周期大约只有 ${Math.max(estimated, 0)} 根 K 线，至少需要 ${MIN_CANDLES} 根。` +
+          error: `所选时间范围按 ${s.interval} 周期大约只有 ${Math.max(estimated, 0)} 根 K 线，至少需要 ${MIN_CANDLES} 根。` +
             `请清空起止时间（按拉取根数往前拉），或把起始时间提前到 ${suggestedStart} 之前。`,
         });
         return;
@@ -122,6 +144,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
       const result = await this.props.api.runStrategyBacktest({
         instanceId: this.props.instance.id,
         source: s.source,
+        interval: s.interval,
         limit: Number(s.limit),
         ...(s.startDate ? { startTime: new Date(s.startDate).getTime() } : {}),
         ...(s.endDate ? { endTime: new Date(s.endDate).getTime() } : {}),
@@ -185,13 +208,17 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
     const s = this.state;
     const instance = this.props.instance;
     const result = s.result;
+    // 实例实盘周期不在常规选项内时（5m/15m）补到最前，默认选中值永远可选。
+    const intervalOptions = BACKTEST_INTERVAL_OPTIONS.some((item) => item.value === instance.interval)
+      ? BACKTEST_INTERVAL_OPTIONS
+      : [{ value: instance.interval, label: `实例周期（${instance.interval}）` }, ...BACKTEST_INTERVAL_OPTIONS];
     return (
       <div className="strategy-modal-backdrop" onClick={this.props.onClose}>
         <div className="strategy-modal strategy-modal-wide glass" onClick={(event) => event.stopPropagation()}>
           <div className="row" style={{ justifyContent: "space-between" }}>
             <h2 style={{ margin: 0, fontSize: 15 }}>
               历史回测 · {instance.name}
-              <span className="small muted">（{TYPE_NAMES[instance.type]} · {instance.symbol} · {instance.interval}）</span>
+              <span className="small muted">（{TYPE_NAMES[instance.type]} · {instance.symbol} · 实盘周期 {instance.interval}）</span>
             </h2>
             <button className="btn" onClick={this.props.onClose}>关闭</button>
           </div>
@@ -199,6 +226,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
           <div className="small muted">
             严格按策略回测：信号与实盘同一函数、只用已收盘 K 线，收盘确认后下一根开盘成交（含手续费与滑点）；
             仓位 {(instance.positionFraction * 100).toFixed(0)}% · 杠杆 {instance.leverage}x · 止损 {(instance.stopLossPct * 100).toFixed(1)}% / 移动 {(instance.trailingStopPct * 100).toFixed(1)}% 取实例参数。
+            回测周期可改选 4 小时 / 一天 / 一周等，与实盘周期不同只影响本次模拟、不改变实盘配置；CSV 按所选周期解读、不做重采样。
             回测只模拟，不会下真实单。
           </div>
 
@@ -212,6 +240,14 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
           </div>
 
           <div className="strategy-form-grid backtest-form-grid">
+            <div className="field">
+              <label>回测周期（默认实盘周期 {instance.interval}，可改选）</label>
+              <select className="input" value={s.interval} onChange={(e) => this.setState({ interval: e.target.value, error: null })}>
+                {intervalOptions.map((item) => (
+                  <option key={item.value} value={item.value}>{item.label}</option>
+                ))}
+              </select>
+            </div>
             {s.source === "okx" ? (
               <>
                 <div className="field">
@@ -275,12 +311,12 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
                 <strong>{result.latest.canOrder ? "有可下单信号" : "无可下单信号"}</strong>
                 <span>{result.latest.reason}</span>
                 <span className="small muted">
-                  最后一根 {this.timeText(result.latest.at)} · 收盘 {FormatService.price(result.latest.price)}
+                  回测周期 {result.interval} · 最后一根 {this.timeText(result.latest.at)} · 收盘 {FormatService.price(result.latest.price)}
                 </span>
               </div>
 
               <div className="backtest-summary">
-                <div><span>数据</span><strong>{result.candleCount} 根</strong><small>{this.timeText(result.startTime)} ~ {this.timeText(result.endTime)}</small></div>
+                <div><span>数据（{result.interval} 周期）</span><strong>{result.candleCount} 根</strong><small>{this.timeText(result.startTime)} ~ {this.timeText(result.endTime)}</small></div>
                 <div><span>最终权益</span><strong>{FormatService.amount(result.summary.finalEquity)}</strong><small>初始 {FormatService.amount(result.summary.initialCapital)}</small></div>
                 <div><span>总盈亏</span><strong className={result.summary.totalPnl >= 0 ? "up" : "down"}>{FormatService.signed(result.summary.totalPnl)}</strong><small>{result.summary.returnPct.toFixed(2)}%</small></div>
                 <div><span>实际交易 / 胜率</span><strong>{result.summary.totalTrades} 笔 · {result.summary.winRatePct.toFixed(1)}%</strong><small>已平仓盈 {result.summary.winningTrades} / 亏 {result.summary.losingTrades}</small></div>

@@ -25,6 +25,12 @@ import { PerformanceCalculator } from "./performance.js";
 
 /** 回测可调参数：初始资金与交易成本；仓位/杠杆/止损不在这里，取实例参数。 */
 export interface HistoryBacktestOptions {
+  /**
+   * 回测周期（如 4h/1d/1w）：可与实例实盘周期不同，只决定本次回测用
+   * 哪种粒度的 K 线逐根评估，不改变实例实盘配置；未传用实例周期。
+   * 合法性由调用方（DashboardRuntime）按 ChartInterval 回测白名单校验。
+   */
+  interval?: string;
   initialCapital?: number;
   /** 单边手续费率（按名义价值），默认 0.05%（OKX 永续 taker 量级）。 */
   feeRate?: number;
@@ -88,6 +94,8 @@ export interface HistoryBacktestResult {
     trailingStopPct: number;
   };
   source: "okx" | "csv";
+  /** 本次回测实际使用的 K 线周期；与 instance.interval（实盘周期）可不同。 */
+  interval: string;
   candleCount: number;
   startTime: number;
   endTime: number;
@@ -270,6 +278,9 @@ export class HistoryBacktestEngine {
       throw new Error(`历史数据只有 ${candles.length} 根，至少需要 130 根 K 线才能完成指标预热（MA120）`);
     }
     const { initialCapital, feeRate, slippageRate } = HistoryBacktestEngine.normalizeOptions(options);
+    // 回测周期：默认实例实盘周期，用户可在弹窗改选 4h/1d/1w 等；
+    // 策略评估只认喂进来的 K 线粒度，周期差异只体现在数据与结果标注。
+    const backtestInterval = options.interval ?? instance.interval;
     // 葛氏配置：实例止损/仓位覆盖全局默认，其余阈值与实盘同一份默认配置。
     const config: StrategyConfig = createStrategyConfig({
       targetPercent: instance.positionFraction,
@@ -548,6 +559,11 @@ export class HistoryBacktestEngine {
             };
 
     const warnings = [...extraWarnings];
+    if (source === "csv") {
+      // CSV 不做重采样：选的回测周期只是对文件粒度的声明，文件本身不是该周期
+      // K 线时结果口径会偏，必须明示而不是假装已按周期聚合。
+      warnings.push(`CSV 按所选回测周期 ${backtestInterval} 解读、未做重采样，请确认文件本身就是 ${backtestInterval} K 线`);
+    }
     if (instance.type === "macd-kdj-momentum") {
       warnings.push("MACD+KDJ 止损与实盘一致走 ATR 口径，实例的固定/移动止损百分比不生效；仓位比例与杠杆生效");
     }
@@ -568,6 +584,7 @@ export class HistoryBacktestEngine {
         trailingStopPct: instance.trailingStopPct,
       },
       source,
+      interval: backtestInterval,
       candleCount: candles.length,
       startTime: candles[0]?.timestamp ?? 0,
       endTime: lastCandle.timestamp,
@@ -597,6 +614,7 @@ export class HistoryBacktestEngine {
       openPosition,
       latest,
       methodology: [
+        `回测周期 ${backtestInterval}（实例实盘周期 ${instance.interval}）；回测周期可不同，只影响本次模拟，不改变实盘实例配置`,
         "信号与实盘共用同一评估函数，只用已收盘 K 线逐根评估，无未来数据",
         "信号在收盘确认、下一根开盘成交（含滑点与手续费）；实盘为收盘后市价单，回测口径更保守",
         "信号明细的买入/卖出只表示形态；状态为未入场/未平仓的信号没有下单，不计入交易明细，实际交易以交易明细和实际交易笔数为准",

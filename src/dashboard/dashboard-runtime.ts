@@ -704,18 +704,22 @@ export class DashboardRuntime {
 
 
   /**
-   * 策略实例历史回测：按实例标的/周期拉 OKX 历史已收盘 K 线，或解析用户
-   * 导入的 CSV，严格按策略逐根模拟。只模拟不下单，不受全局开关/AI 审核
-   * 约束（口径在结果 methodology 明示）；实例参数取当前保存值。
+   * 策略实例历史回测：按实例标的 + 所选回测周期（4h/1d/1w 等，可与实例
+   * 实盘周期不同，未传默认实例周期）拉 OKX 历史已收盘 K 线，或解析用户
+   * 导入的 CSV（按所选周期解读、不重采样），严格按策略逐根模拟。
+   * 只模拟不下单，不受全局开关/AI 审核约束（口径在结果 methodology 明示）；
+   * 仓位/杠杆/止损取实例当前保存值，回测周期不回写实例配置。
    */
   public async historyBacktest(body: string): Promise<unknown> {
     const parsed = JSON.parse(body) as {
-      instanceId?: unknown; source?: unknown; csv?: unknown;
+      instanceId?: unknown; source?: unknown; csv?: unknown; interval?: unknown;
       limit?: unknown; startTime?: unknown; endTime?: unknown;
       initialCapital?: unknown; feeRate?: unknown; slippageRate?: unknown;
     };
     const instance = this.strategyInstances.find((item) => item.id === parsed.instanceId);
     if (!instance) throw new Error("策略实例不存在，请刷新策略列表后重试");
+    // 回测周期校验：非法周期明确报错，不静默回退到实例周期冒充所选周期。
+    const backtestInterval = ChartInterval.normalizeBacktest(parsed.interval, instance.interval);
     const source = parsed.source === "csv" ? "csv" : parsed.source === "okx" ? "okx" : null;
     if (!source) throw new Error("数据来源无效，请选择 OKX 历史 K 线或 CSV 导入");
     let candles: import("../data/types.js").Candle[];
@@ -743,25 +747,25 @@ export class DashboardRuntime {
       // 起止留空=按根数往前拉（默认口径）；填了起始时间先按周期估算根数，
       // 范围太小（如 1w 只选 1 天）必然不足 130 根，拉取前就拦下并给具体建议。
       // 只填结束时间不拦：拉取从结束时间往前翻页，能拉满根数。
-      const durationMs = ChartInterval.milliseconds(instance.interval);
+      const durationMs = ChartInterval.milliseconds(backtestInterval);
       const suggestedStartText = new Date((endTime ?? Date.now()) - 130 * durationMs).toLocaleDateString("zh-CN");
       if (startTime !== undefined) {
         const estimated = Math.floor(((endTime ?? Date.now()) - startTime) / durationMs) + 1;
         if (estimated < 130) {
           throw new Error(
-            `所选时间范围按 ${instance.interval} 周期大约只有 ${Math.max(estimated, 0)} 根 K 线，至少需要 130 根。` +
+            `所选时间范围按 ${backtestInterval} 周期大约只有 ${Math.max(estimated, 0)} 根 K 线，至少需要 130 根。` +
             `请清空起止时间（按拉取根数往前拉），或把起始时间提前到 ${suggestedStartText} 之前`,
           );
         }
       }
-      candles = await this.runtime.client.loadHistoryCandles(instance.symbol, instance.interval, {
+      candles = await this.runtime.client.loadHistoryCandles(instance.symbol, backtestInterval, {
         limit: Math.floor(limit),
         ...(startTime !== undefined ? { startTime } : {}),
         ...(endTime !== undefined ? { endTime } : {}),
       });
       if (candles.length < 130) {
         throw new Error(
-          `OKX 只拉到 ${candles.length} 根已收盘 K 线（${instance.symbol} · ${instance.interval}），至少需要 130 根。` +
+          `OKX 只拉到 ${candles.length} 根已收盘 K 线（${instance.symbol} · ${backtestInterval}），至少需要 130 根。` +
           (startTime !== undefined
             ? `请清空起止时间（按拉取根数往前拉），或把起始时间提前到 ${suggestedStartText} 之前`
             : "该标的该周期历史数据可能不足，请换更小周期或确认标的存在"),
@@ -769,6 +773,7 @@ export class DashboardRuntime {
       }
     }
     return HistoryBacktestEngine.run(instance, candles, source, {
+      interval: backtestInterval,
       ...(parsed.initialCapital !== undefined ? { initialCapital: Number(parsed.initialCapital) } : {}),
       ...(parsed.feeRate !== undefined ? { feeRate: Number(parsed.feeRate) } : {}),
       ...(parsed.slippageRate !== undefined ? { slippageRate: Number(parsed.slippageRate) } : {}),
