@@ -8,7 +8,7 @@
 import { GarchVolatility } from "./garch.js";
 import { KellySizer } from "./kelly.js";
 import { HistoricalVar } from "./var.js";
-import type { EntrySizingPlan, MathRiskSettings } from "./types.js";
+import { KELLY_FLOOR_FRACTION, type EntrySizingPlan, type MathRiskSettings } from "./types.js";
 
 /**
  * 开仓定仓：实例仓位依次经 GARCH 缩放、Kelly 上限、VaR 预检。
@@ -63,11 +63,16 @@ export class EntrySizer {
       if (kellyCapFraction === null) {
         notes.push(kelly.note);
       } else if (kellyCapFraction <= 0) {
-        return {
-          allowed: false, blockReason: `${kelly.note}，已拦截开仓（设置页可关闭 Kelly 上限）`,
-          marginFraction: 0, garchScale, garchForecastVolPct, kellyCapFraction, kellySamples,
-          estimatedVarPctOfEquity, cvarPct, notes,
-        };
+        // 自愈下限（防锁死）：原始上限为 0 不再拦截一切开仓，否则无新交易、
+        // 滚动样本永不更新。按 min(当前仓位, 5%) 小仓探仓，新成交进入最近
+        // 100 笔样本；胜率/赔率恢复后上限自动转正、本下限自动解除。
+        // 探仓仍要过后面的 VaR 预检，说明写进 notes 由调用方记日志。
+        fraction = Math.min(fraction, KELLY_FLOOR_FRACTION);
+        kellyCapFraction = fraction;
+        notes.push(
+          `${kelly.note}；本次按自愈下限探仓，保证金比例 ${(fraction * 100).toFixed(1)}%`
+          + `（下限 ${(KELLY_FLOOR_FRACTION * 100).toFixed(0)}%，样本恢复后自动解除，设置页可关闭 Kelly 上限）`,
+        );
       } else if (fraction > kellyCapFraction) {
         notes.push(`${kelly.note}，仓位 ${(fraction * 100).toFixed(1)}% → ${(kellyCapFraction * 100).toFixed(1)}%`);
         fraction = kellyCapFraction;

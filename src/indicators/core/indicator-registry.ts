@@ -64,6 +64,3 @@ export class IndicatorRegistry {
     this.calculators.clear();
   }
 }
-
-/** 全局指标注册表单例 */
-export const globalIndicatorRegistry = new IndicatorRegistry();

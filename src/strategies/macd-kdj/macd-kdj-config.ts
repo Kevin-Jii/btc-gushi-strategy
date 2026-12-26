@@ -29,6 +29,18 @@ export interface MacdKdjStrategyConfig extends StrategyConfigContext {
   atrTrailingMultiplier: number;
   kdjOversold: number;
   jOversold: number;
+  /**
+   * 入场是否要求 DIF>0（默认 true，与原四重硬条件一致）。ETH 三周期回测
+   * 显示 DIF>0 与 KDJ 超卖金叉互相矛盾、是零交易主因之一，但单独去掉
+   * 只多出 0~3 笔，不达改默认的线；做成实例可调供回测研究，默认不变。
+   */
+  requireDifPositive: boolean;
+  /**
+   * 入场是否要求 KDJ 超卖（默认 true，与原四重硬条件一致）。去掉后 ETH
+   * 1d/4h 交易与收益大增但 1h 收益转负、回撤 -62%，三周期不一致，
+   * 不达改默认的线；做成实例可调供回测研究，默认不变。
+   */
+  requireKdjOversold: boolean;
 }
 
 export const defaultMacdKdjConfig: MacdKdjStrategyConfig = {
@@ -37,6 +49,8 @@ export const defaultMacdKdjConfig: MacdKdjStrategyConfig = {
   macdFast: 12, macdSlow: 26, macdSignal: 9, kdjPeriod: 9, kdjSmooth: 3,
   emaPeriod: 20, volumePeriod: 20, volumeMultiplier: 1.2, atrPeriod: 14,
   atrStopMultiplier: 1.5, atrTrailingMultiplier: 1.8, kdjOversold: 35, jOversold: 20,
+  // 放宽开关默认全开（=原硬条件）：ETH 回测无变体三周期达线，不改默认。
+  requireDifPositive: true, requireKdjOversold: true,
 };
 
 /**
@@ -72,6 +86,9 @@ export class MacdKdjConfigValidator {
     );
     StrategyConfigValidator.assertNonNegativeFinite("kdjOversold", config.kdjOversold);
     StrategyConfigValidator.assertNonNegativeFinite("jOversold", config.jOversold);
+    if (typeof config.requireDifPositive !== "boolean" || typeof config.requireKdjOversold !== "boolean") {
+      throw new Error("策略配置非法：requireDifPositive/requireKdjOversold 必须是开关值");
+    }
     }
 }
 

@@ -15,3 +15,6 @@ export * from "./entry-sizer.js";
 export * from "./backtest-metrics.js";
 export * from "./kalman-filter.js";
 export * from "./ou-mean-reversion.js";
+export * from "./monte-carlo.js";
+export * from "./optimal-stopping.js";
+export * from "./cointegration.js";

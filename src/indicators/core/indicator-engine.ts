@@ -244,8 +244,3 @@ export class IndicatorEngine {
     };
   }
 }
-
-/**
- * 全局指标引擎实例
- */
-export const globalIndicatorEngine = new IndicatorEngine();

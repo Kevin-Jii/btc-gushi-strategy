@@ -19,7 +19,7 @@ import type { StrategyConfig } from "../config/strategy.config.js";
 import type { Candle, StrategySignal as DataStrategySignal } from "../data/types.js";
 import { StrategyEngine, type StrategyEvaluation } from "../strategies/strategy.js";
 import { evaluateMacdKdj, shouldBuy as shouldBuyMacdKdj, shouldSell as shouldSellMacdKdj } from "../strategies/macd-kdj/macd-kdj-rules.js";
-import { defaultMacdKdjConfig } from "../strategies/macd-kdj/macd-kdj-config.js";
+import { createMacdKdjConfig, defaultMacdKdjConfig, type MacdKdjStrategyConfig } from "../strategies/macd-kdj/macd-kdj-config.js";
 import type { MacdKdjSnapshot } from "../strategies/macd-kdj/macd-kdj-types.js";
 import { OuMeanReversion, defaultOuConfig, type OuMeanReversionConfig, type OuSnapshot } from "../math-models/ou-mean-reversion.js";
 import { KalmanTrendFilter } from "../math-models/kalman-filter.js";
@@ -139,12 +139,15 @@ export class LiveStrategyEvaluator {
    *   葛氏只用当前根（增量引擎），但平滑开启时需要历史推进滤波器，
    *   调用方应传截至当前根的完整序列（回测/实盘均已如此）。
    * @param ouConfig OU 实例参数；非 OU 类型忽略，未传用默认参数。
+   * @param macdKdjConfig MACD+KDJ 实例入场条件覆盖（量能倍数/超卖阈值/放宽开关）；
+   * 非该类型忽略，未传用默认硬条件，默认行为不变。
    */
   public process(
     strategyId: StrategyType,
     candle: Candle,
     candles: Candle[],
     ouConfig: OuMeanReversionConfig = defaultOuConfig,
+    macdKdjConfig: Partial<MacdKdjStrategyConfig> = {},
   ): StrategyEvaluation | null {
     // 防未来数据：只取到当前根为止（重放历史时调用方可能传了更长的数组）。
     let end = candles.length;
@@ -182,10 +185,14 @@ export class LiveStrategyEvaluator {
         entrySignal: snapshot.buy,
       };
     }
-    const snapshot = evaluateMacdKdj([...signal], defaultMacdKdjConfig);
+    // 实例入场条件覆盖合并到默认配置并校验；无覆盖时与原默认逐位一致。
+    const macdConfig = Object.keys(macdKdjConfig).length > 0
+      ? createMacdKdjConfig(macdKdjConfig)
+      : defaultMacdKdjConfig;
+    const snapshot = evaluateMacdKdj([...signal], macdConfig);
     this.latestMacdKdj = snapshot;
     if (!snapshot) return null;
-    const buy = shouldBuyMacdKdj(snapshot, defaultMacdKdjConfig);
+    const buy = shouldBuyMacdKdj(snapshot, macdConfig);
     const sell = shouldSellMacdKdj(snapshot);
     const macdSignal = { buy: buy ? "MACD_KDJ_BUY" : null, sell: sell ? "MACD_KDJ_EXIT" : null, ...(buy ? { buyReason: `MACD/KDJ 共振评分 ${snapshot.score}/10` } : {}), ...(sell ? { sellReason: "MACD 死叉且柱收缩（动能衰竭）" } : {}) } as unknown as DataStrategySignal;
     return { context: { currentPrice: candle.close, prevClose: candle.close, prev2Close: candle.close, prevOpen: candle.open, prevLow: candle.low, prevHigh: candle.high, ma20: snapshot.ema20, ma60: snapshot.ema20, ma120: snapshot.ema20, prevMA120: snapshot.ema20, ma120_6: snapshot.ema20, prevMA60: snapshot.ema20, ma60_3: snapshot.ema20, ma60_4: snapshot.ema20, ma60_5: snapshot.ema20, ma60_6: snapshot.ema20, prevBias60: 0, bias60: 0, volumeConfirm: snapshot.volumeConfirmed, resistance: candle.high, support: candle.low }, signal: macdSignal, trendFilter: snapshot.hardConditions.emaTrend, entrySignal: buy };

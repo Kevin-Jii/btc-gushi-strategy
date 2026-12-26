@@ -42,7 +42,9 @@ function instance(type: StrategyInstance["type"]): StrategyInstance {
     leverage: 3,
     stopLossPct: 0.08,
     trailingStopPct: 0.08,
-    ouLookbackBars: 60, ouEntryZ: 2, ouExitZ: 0, ouMaxHalfLifeBars: 30, kalmanSmoothing: false,
+    ouLookbackBars: 60, ouEntryZ: 2, ouExitZ: 0, ouMaxHalfLifeBars: 30,
+    macdKdjVolumeMultiplier: 1.2, macdKdjKdjOversold: 35, macdKdjJOversold: 20,
+    macdKdjRequireDifPositive: true, macdKdjRequireKdjOversold: true, kalmanSmoothing: false,
     builtin: false,
     createdAt: 0,
     updatedAt: 0,
@@ -165,4 +167,35 @@ console.log("history-backtest.test.ts 全部通过");
     assert.equal(on.summary.finalEquity, onAgain.summary.finalEquity);
     assert.ok(!on.warnings.some((line) => line.includes("卡尔曼") && line.includes("不生效")), "平滑对任意策略都应生效");
   }
+}
+
+// 7) CSV 上限放宽：78569 行（ETH 1h 全历史量级）分片解析整段可导，超 200000 行仍拦截。
+{
+  const rows = ["timestamp,open,high,low,close,volume"];
+  for (let index = 0; index < 78_569; index += 1) {
+    const base = 100 + (index % 500) * 0.1;
+    rows.push(`${1_700_000_000_000 + index * 3_600_000},${base},${base + 1},${base - 1},${base + 0.5},${1000 + (index % 97)}`);
+  }
+  const parsed = CsvCandleParser.parse(rows.join("\n"));
+  assert.equal(parsed.candles.length, 78_569, "1h 全历史量级整段可导");
+  assert.equal(CsvCandleParser.maxDataRows, 200_000);
+}
+
+// 8) MACD+KDJ 放宽开关默认不变、实例可调：默认硬条件与放宽后结果可区分且可复现。
+{
+  const candles = syntheticCandles(600, 50);
+  const strict = HistoryBacktestEngine.run(instance("macd-kdj-momentum"), candles, "csv", {});
+  assert.equal(strict.instance.macdKdjRequireDifPositive, true, "默认要求 DIF>0 不变");
+  assert.equal(strict.instance.macdKdjRequireKdjOversold, true, "默认要求 KDJ 超卖不变");
+  const relaxedInstance = {
+    ...instance("macd-kdj-momentum"),
+    macdKdjRequireDifPositive: false,
+    macdKdjRequireKdjOversold: false,
+    macdKdjVolumeMultiplier: 1,
+  };
+  const relaxed = HistoryBacktestEngine.run(relaxedInstance, candles, "csv", {});
+  const relaxedAgain = HistoryBacktestEngine.run(relaxedInstance, candles, "csv", {});
+  assert.equal(relaxed.instance.macdKdjRequireKdjOversold, false);
+  assert.equal(relaxed.summary.finalEquity, relaxedAgain.summary.finalEquity, "放宽参数回测可复现");
+  assert.ok(relaxed.summary.buySignals >= strict.summary.buySignals, "放宽后买入形态不少于默认");
 }

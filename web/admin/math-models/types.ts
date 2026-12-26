@@ -17,4 +17,6 @@ export const MATH_STRATEGY_NAMES: Record<string, string> = {
   "gushi-ma": "葛氏八法则",
   "macd-kdj-momentum": "MACD + KDJ",
   "ou-mean-reversion": "OU 均值回归",
+  // 协整配对：新策略类型默认停用、只做回测研究，未接实盘。
+  "cointegration-pair": "协整配对 · 双标的价差",
 };

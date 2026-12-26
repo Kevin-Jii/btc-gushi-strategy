@@ -625,3 +625,82 @@ tr:last-child td { border-bottom: none; }
 .mm-reason { font-size: 12px; color: var(--text-3); padding: 4px 0 2px; line-height: 1.5; }
 .mm-kelly + .mm-kelly { border-top: 1px solid var(--divider); }
 .mm-wide { overflow-x: auto; }
+
+/* 手动交易面板（TradePanel）：OKX 专业终端式右侧下单栏 + 毛玻璃。
+   布局口径：与图表同行 flex 排布，展开占固定宽、图表让位，绝不浮层覆盖；
+   默认收起为 40px 窄条，图表近全宽。面板用强玻璃层（与图表卡同档），
+   高密度小字、1px 分隔、数字等宽右对齐、颜色只表语义（开多绿/平仓红/实盘红）。 */
+.overview-main { display: flex; gap: 6px; min-width: 0; min-height: 0; width: 100%; max-width: 100%; }
+.overview-main > .chart-stage-wrap { flex: 1; min-width: 0; }
+.trade-panel {
+  flex: none; width: 304px; min-height: 0; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px 14px; border-radius: 6px;
+  background: var(--panel-strong);
+  -webkit-backdrop-filter: var(--panel-strong-blur);
+  backdrop-filter: var(--panel-strong-blur);
+  border: 1px solid var(--border);
+  box-shadow: var(--glass-highlight), var(--glass-shadow);
+}
+/* 收起态窄条：整条可点展开，竖排标签不占图表宽度 */
+.trade-panel.is-collapsed { width: 40px; padding: 8px 4px; overflow: hidden; }
+.trade-rail-btn {
+  flex: 1; display: flex; flex-direction: column; align-items: center; gap: 10px;
+  padding: 8px 0; border: none; border-radius: 4px; background: transparent; color: var(--text-2);
+}
+.trade-rail-btn:hover { background: var(--hover); color: var(--text); }
+.trade-rail-arrow { font-size: 16px; line-height: 1; }
+.trade-rail-label { writing-mode: vertical-rl; letter-spacing: .2em; font-size: 13px; font-weight: 600; }
+.trade-head { display: flex; align-items: center; gap: 8px; }
+.trade-title { font-size: 14px; font-weight: 600; }
+.trade-collapse-btn {
+  margin-left: auto; width: 26px; height: 26px; flex: none;
+  border: 1px solid var(--border); border-radius: 4px;
+  background: var(--panel-2); color: var(--text-2); font-size: 15px; line-height: 1;
+}
+.trade-collapse-btn:hover { background: var(--hover); color: var(--text); }
+.trade-symbol-row {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  padding-bottom: 8px; border-bottom: 1px solid var(--divider);
+}
+.trade-symbol { font-size: 13px; font-weight: 600; }
+.trade-price { font-size: 18px; font-weight: 700; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+.trade-account-row {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums;
+}
+.trade-account-row > span:last-child { color: var(--text); text-align: right; }
+.trade-form { display: grid; gap: 10px; margin-top: 2px; }
+.trade-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.trade-num-input { text-align: right; font-variant-numeric: tabular-nums; }
+.trade-percent-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.trade-percent-row button {
+  padding: 4px 0; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--panel-2); color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.trade-percent-row button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.trade-percent-row button:disabled { opacity: .5; cursor: not-allowed; }
+/* 审核状态条：默认灰、通过绿、参数无效红，只表语义不用大色块 */
+.trade-review-strip {
+  padding: 8px 10px; border-radius: 6px; font-size: 12px; line-height: 1.5;
+  color: var(--text-2); background: var(--panel-2); border: 1px solid var(--divider);
+}
+.trade-review-strip.is-approved {
+  color: var(--up);
+  background: color-mix(in srgb, var(--up) 10%, transparent);
+  border-color: color-mix(in srgb, var(--up) 35%, transparent);
+}
+.trade-review-strip.is-invalid {
+  color: var(--down);
+  background: color-mix(in srgb, var(--down) 10%, transparent);
+  border-color: color-mix(in srgb, var(--down) 35%, transparent);
+}
+.trade-action { width: 100%; padding: 9px 14px; font-weight: 600; }
+/* 平仓用描边红：与实心绿开多拉开层级，退出永远可达但不抢主按钮 */
+.trade-action-outline { background: transparent; color: var(--down); border-color: color-mix(in srgb, var(--down) 55%, transparent); }
+.trade-action-outline:hover:not(:disabled) { background: color-mix(in srgb, var(--down) 10%, transparent); filter: none; }
+.trade-footnote { line-height: 1.5; }
+@media (max-width: 1100px) {
+  .trade-panel { width: 272px; }
+  .trade-panel.is-collapsed { width: 36px; }
+}

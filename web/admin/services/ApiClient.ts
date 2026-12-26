@@ -126,6 +126,8 @@ export interface StrategyBacktestInput {
   mathRisk?: { garchEnabled?: boolean; kellyEnabled?: boolean; varEnabled?: boolean };
   /** 卡尔曼信号平滑（策略无关）：未传跟随该实例开关，默认关。 */
   kalmanFilter?: boolean;
+  /** 最优停止可选出场：默认关，勾选只影响本次回测对比，不进实盘。 */
+  optimalStopping?: boolean;
 }
 
 /** 策略历史回测结果，与后端 HistoryBacktestResult 同口径。 */
@@ -161,6 +163,16 @@ export interface StrategyBacktestResult {
     /** EVT 尾部风险（只展示不拦截）；样本不足为 null。 */
     evt: { samples: number; exceedances: number; thresholdPct: number; shapeXi: number; var99Pct: number; var999Pct: number; cvar999Pct: number; maxObservedLossPct: number } | null;
     kalmanFilter: boolean;
+    /** 蒙特卡洛重采样分布（收益/回撤分位数 %）；旧后端/样本不足为 null。 */
+    monteCarlo: {
+      paths: number; blockLength: number; seed: number; samples: number;
+      returnQuantiles: { p5: number; p25: number; p50: number; p75: number; p95: number };
+      drawdownQuantiles: { p5: number; p25: number; p50: number; p75: number; p95: number };
+      probLossPct: number; probDrawdownOver20Pct: number; probDrawdownOver30Pct: number;
+      medianFinalEquity: number;
+    } | null;
+    /** 最优停止出场启用状态与触发次数。 */
+    optimalStopping: { enabled: boolean; exits: number };
   };
   openPosition: { entryTimestamp: number; entryPrice: number; quantity: number; margin: number; unrealizedPnl: number; entryReason: string } | null;
   latest: { canOrder: boolean; action: string; signal: string | null; reason: string; at: number; price: number };
@@ -191,6 +203,12 @@ export interface StrategyInstanceInput {
   ouEntryZ: number;
   ouExitZ: number;
   ouMaxHalfLifeBars: number;
+  /** MACD+KDJ 入场条件参数（仅该类型生效，默认原硬条件）。 */
+  macdKdjVolumeMultiplier: number;
+  macdKdjKdjOversold: number;
+  macdKdjJOversold: number;
+  macdKdjRequireDifPositive: boolean;
+  macdKdjRequireKdjOversold: boolean;
   /** 卡尔曼信号平滑（数学模型预处理层，全策略类型通用，默认关）。 */
   kalmanSmoothing: boolean;
 }

@@ -769,6 +769,11 @@ export class DashboardRuntime {
           ouEntryZ: instance.ouEntryZ,
           ouExitZ: instance.ouExitZ,
           ouMaxHalfLifeBars: instance.ouMaxHalfLifeBars,
+          macdKdjVolumeMultiplier: instance.macdKdjVolumeMultiplier,
+          macdKdjKdjOversold: instance.macdKdjKdjOversold,
+          macdKdjJOversold: instance.macdKdjJOversold,
+          macdKdjRequireDifPositive: instance.macdKdjRequireDifPositive,
+          macdKdjRequireKdjOversold: instance.macdKdjRequireKdjOversold,
           kalmanSmoothing: instance.kalmanSmoothing,
         });
       } else {
@@ -831,6 +836,8 @@ export class DashboardRuntime {
       trialCount?: unknown;
       mathRisk?: { garchEnabled?: unknown; kellyEnabled?: unknown; varEnabled?: unknown };
       kalmanFilter?: unknown;
+      /** 最优停止可选出场（默认关，仅回测对比）。 */
+      optimalStopping?: unknown;
     };
     const instance = this.strategyInstances.find((item) => item.id === parsed.instanceId);
     if (!instance) throw new Error("策略实例不存在，请刷新策略列表后重试");
@@ -899,6 +906,8 @@ export class DashboardRuntime {
       ...(parsed.trialCount !== undefined ? { trialCount: Number(parsed.trialCount) } : {}),
       // 卡尔曼信号平滑：弹窗勾选为准，未传跟随该实例的开关（默认关，策略无关）。
       kalmanFilter: boolOr(parsed.kalmanFilter, instance.kalmanSmoothing),
+      // 最优停止出场：默认关，弹窗勾选才开，只影响本次回测不进实盘。
+      optimalStopping: boolOr(parsed.optimalStopping, false),
       mathRisk: {
         garchEnabled: boolOr(parsed.mathRisk?.garchEnabled, this.globalSettings.garchEnabled),
         garchTargetVolPct: this.globalSettings.garchTargetVolPct,

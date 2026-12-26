@@ -59,6 +59,16 @@ export interface StrategyInstance {
   ouExitZ: number;
   /** OU 半衰期上限（根，仅 OU 类型生效）：超过判定非均值回归不入场。 */
   ouMaxHalfLifeBars: number;
+  /** MACD+KDJ 量能确认倍数（仅该类型生效）：量 > 前 20 根均量×倍数，默认 1.2。 */
+  macdKdjVolumeMultiplier: number;
+  /** MACD+KDJ K 超卖阈值（仅该类型生效）：K 低于它算超卖，默认 35。 */
+  macdKdjKdjOversold: number;
+  /** MACD+KDJ J 超卖阈值（仅该类型生效）：J 低于它算超卖，默认 20。 */
+  macdKdjJOversold: number;
+  /** MACD+KDJ 是否要求 DIF>0（仅该类型生效）：默认 true=原硬条件，关=放宽研究。 */
+  macdKdjRequireDifPositive: boolean;
+  /** MACD+KDJ 是否要求 KDJ 超卖（仅该类型生效）：默认 true=原硬条件，关=只看金叉。 */
+  macdKdjRequireKdjOversold: boolean;
   /**
    * 卡尔曼信号平滑（数学模型预处理层，与策略类型解耦）：
    * 开=本实例的信号输入先经卡尔曼滤波平滑再喂策略（葛氏/MACD+KDJ/OU 通用），
@@ -86,6 +96,12 @@ export interface StrategyInstanceInput {
   ouEntryZ: number;
   ouExitZ: number;
   ouMaxHalfLifeBars: number;
+  /** MACD+KDJ 入场条件参数（非该类型忽略但保留默认值，表单只在该类型展示）。 */
+  macdKdjVolumeMultiplier: number;
+  macdKdjKdjOversold: number;
+  macdKdjJOversold: number;
+  macdKdjRequireDifPositive: boolean;
+  macdKdjRequireKdjOversold: boolean;
   /** 卡尔曼信号平滑开关（全策略类型通用，默认关；旧表单缺失按关处理）。 */
   kalmanSmoothing: boolean;
 }
@@ -123,6 +139,11 @@ export class StrategyInstanceModel {
         ouEntryZ: 2,
         ouExitZ: 0,
         ouMaxHalfLifeBars: 30,
+        macdKdjVolumeMultiplier: 1.2,
+        macdKdjKdjOversold: 35,
+        macdKdjJOversold: 20,
+        macdKdjRequireDifPositive: true,
+        macdKdjRequireKdjOversold: true,
         kalmanSmoothing: false,
         builtin: true,
         createdAt: now,
@@ -143,6 +164,11 @@ export class StrategyInstanceModel {
         ouEntryZ: 2,
         ouExitZ: 0,
         ouMaxHalfLifeBars: 30,
+        macdKdjVolumeMultiplier: 1.2,
+        macdKdjKdjOversold: 35,
+        macdKdjJOversold: 20,
+        macdKdjRequireDifPositive: true,
+        macdKdjRequireKdjOversold: true,
         kalmanSmoothing: false,
         builtin: true,
         createdAt: now,
@@ -165,6 +191,11 @@ export class StrategyInstanceModel {
         ouEntryZ: 2,
         ouExitZ: 0,
         ouMaxHalfLifeBars: 30,
+        macdKdjVolumeMultiplier: 1.2,
+        macdKdjKdjOversold: 35,
+        macdKdjJOversold: 20,
+        macdKdjRequireDifPositive: true,
+        macdKdjRequireKdjOversold: true,
         kalmanSmoothing: false,
         builtin: true,
         createdAt: now,
@@ -218,6 +249,28 @@ export class StrategyInstanceModel {
     if (!Number.isFinite(ouMaxHalfLifeBars) || ouMaxHalfLifeBars < 1 || ouMaxHalfLifeBars > 500) {
       throw new Error("OU 半衰期上限必须在 1 到 500 根之间");
     }
+    // MACD+KDJ 入场条件参数：旧存储/非该类型表单缺失回退原硬条件默认值
+    // （量能 1.2、K 超卖 35、J 超卖 20、DIF>0 与超卖都要求），填了严格校验。
+    const macdKdjVolumeMultiplier = parsed.macdKdjVolumeMultiplier === undefined ? 1.2 : Number(parsed.macdKdjVolumeMultiplier);
+    if (!Number.isFinite(macdKdjVolumeMultiplier) || macdKdjVolumeMultiplier <= 0 || macdKdjVolumeMultiplier > 10) {
+      throw new Error("MACD+KDJ 量能确认倍数必须在 0 到 10 之间，如 1.2 表示量超均量 1.2 倍确认");
+    }
+    const macdKdjKdjOversold = parsed.macdKdjKdjOversold === undefined ? 35 : Number(parsed.macdKdjKdjOversold);
+    if (!Number.isFinite(macdKdjKdjOversold) || macdKdjKdjOversold < 0 || macdKdjKdjOversold > 100) {
+      throw new Error("MACD+KDJ K 超卖阈值必须在 0 到 100 之间，如 35");
+    }
+    const macdKdjJOversold = parsed.macdKdjJOversold === undefined ? 20 : Number(parsed.macdKdjJOversold);
+    if (!Number.isFinite(macdKdjJOversold) || macdKdjJOversold < 0 || macdKdjJOversold > 100) {
+      throw new Error("MACD+KDJ J 超卖阈值必须在 0 到 100 之间，如 20");
+    }
+    if (parsed.macdKdjRequireDifPositive !== undefined && typeof parsed.macdKdjRequireDifPositive !== "boolean") {
+      throw new Error("MACD+KDJ 要求 DIF>0 必须是开关值");
+    }
+    if (parsed.macdKdjRequireKdjOversold !== undefined && typeof parsed.macdKdjRequireKdjOversold !== "boolean") {
+      throw new Error("MACD+KDJ 要求 KDJ 超卖必须是开关值");
+    }
+    const macdKdjRequireDifPositive = parsed.macdKdjRequireDifPositive !== false;
+    const macdKdjRequireKdjOversold = parsed.macdKdjRequireKdjOversold !== false;
     // 卡尔曼平滑是实例级开关（策略无关预处理层）：旧存储/旧表单缺失按关，
     // 填了非布尔值直接报错，不静默当关掩盖用户意图。
     if (parsed.kalmanSmoothing !== undefined && typeof parsed.kalmanSmoothing !== "boolean") {
@@ -226,7 +279,9 @@ export class StrategyInstanceModel {
     const kalmanSmoothing = parsed.kalmanSmoothing === true;
     return {
       name, type, symbol, interval, positionFraction, leverage, stopLossPct, trailingStopPct,
-      ouLookbackBars, ouEntryZ, ouExitZ, ouMaxHalfLifeBars, kalmanSmoothing,
+      ouLookbackBars, ouEntryZ, ouExitZ, ouMaxHalfLifeBars,
+      macdKdjVolumeMultiplier, macdKdjKdjOversold, macdKdjJOversold,
+      macdKdjRequireDifPositive, macdKdjRequireKdjOversold, kalmanSmoothing,
     };
   }
 

@@ -6,7 +6,6 @@
  */
 import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
-import UnoCSS from "unocss/vite";
 
 /** 解析端口环境变量：非法或未设置时回退默认值，避免配错直接起不来。 */
 function resolvePort(raw: string | undefined, fallback: number): number {
@@ -20,7 +19,9 @@ export default defineConfig(({ mode }) => {
   const frontendPort = resolvePort(env.VITE_PORT ?? env.PORT, 15173);
   const backendPort = resolvePort(env.DASHBOARD_PORT, 18787);
   return {
-    plugins: [react(), UnoCSS()],
+    // 样式全部走 web/admin/styles/glass.css，不再引入 UnoCSS（旧 shortcut 与
+    // preflight 已无组件使用，preflight 写死的深色底还会与浅色主题打架）。
+    plugins: [react()],
     server: {
       host: "127.0.0.1",
       port: frontendPort,

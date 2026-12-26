@@ -318,7 +318,7 @@ export class App extends Component<Record<string, never>, AppState> {
       default:
         return (
           <OverviewPage
-            state={dashboard} theme={theme}
+            state={dashboard} api={this.api} theme={theme}
             chartLoading={this.state.chartLoading}
             chartError={this.state.chartError}
             onChartErrorDismiss={() => this.setState({ chartError: null })}

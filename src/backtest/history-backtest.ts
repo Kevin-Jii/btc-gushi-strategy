@@ -25,8 +25,10 @@ import { defaultMacdKdjConfig } from "../strategies/macd-kdj/macd-kdj-config.js"
 import type { StrategyInstance } from "../strategies/strategy-instance.js";
 import { PerformanceCalculator } from "./performance.js";
 import {
-  BacktestMetrics, EntrySizer, EvtTailRisk, KellySizer,
+  BacktestMetrics, EntrySizer, EvtTailRisk, KellySizer, MonteCarloResampler,
+  OptimalStoppingExit, defaultOptimalStoppingConfig,
   type BacktestRiskMetrics, type EvtEstimate, type KellyEstimate, type MathRiskSettings,
+  type MonteCarloRobustness,
 } from "../math-models/index.js";
 
 /** 回测可调参数：初始资金与交易成本；仓位/杠杆/止损不在这里，取实例参数。 */
@@ -56,6 +58,14 @@ export interface HistoryBacktestOptions {
    * 默认关，与加本功能前结果完全一致。用于回测对比 MA 口径，不改葛氏规则。
    */
   kalmanFilter?: boolean;
+  /**
+   * 最优停止可选出场（数学远期批）：默认关，关时结果与加本功能前完全一致；
+   * 开=持仓浮盈越界且漂移衰竭时提前止盈离场（下一根开盘成交），
+   * 只提前止盈、绝不延迟硬止损；仅回测对比，不进实盘。
+   */
+  optimalStopping?: boolean;
+  /** 蒙特卡洛重采样路径数（稳健性分布），默认 1000，范围 10~20000。 */
+  monteCarloPaths?: number;
 }
 
 /** 一笔已平仓模拟交易。returnPct 为净盈亏 / 保证金。 */
@@ -116,6 +126,11 @@ export interface HistoryBacktestResult {
     ouEntryZ: number;
     ouExitZ: number;
     ouMaxHalfLifeBars: number;
+    macdKdjVolumeMultiplier: number;
+    macdKdjKdjOversold: number;
+    macdKdjJOversold: number;
+    macdKdjRequireDifPositive: boolean;
+    macdKdjRequireKdjOversold: boolean;
     /** 实例的卡尔曼信号平滑开关（回测弹窗可临时覆盖，见 summary.kalmanFilter）。 */
     kalmanSmoothing: boolean;
   };
@@ -156,7 +171,7 @@ export interface HistoryBacktestResult {
     kelly: KellyEstimate;
     /** 被 VaR 预检拦截的入场信号数（数学风控开启时）。 */
     varBlockedSignals: number;
-    /** 被 Kelly 上限为 0 拦截的入场信号数。 */
+    /** 被 Kelly 拦截的入场信号数（上限为 0 已改 5% 下限探仓自愈，正常为 0，保留字段兼容）。 */
     kellyBlockedSignals: number;
     /** 被 GARCH 降仓的入场次数。 */
     garchScaledEntries: number;
@@ -164,6 +179,10 @@ export interface HistoryBacktestResult {
     evt: EvtEstimate | null;
     /** 本次回测是否启用卡尔曼信号平滑（对本实例策略类型生效）。 */
     kalmanFilter: boolean;
+    /** 蒙特卡洛路径重采样稳健性分布（收益/回撤分位数）；样本不足为 null。 */
+    monteCarlo: MonteCarloRobustness | null;
+    /** 最优停止出场：是否启用与实际触发次数（默认关、触发 0）。 */
+    optimalStopping: { enabled: boolean; exits: number };
   };
   openPosition: HistoryBacktestOpenPosition | null;
   /** 最后一根已收盘 K 线的结论：现在严格按策略有没有可下单信号。 */
@@ -205,8 +224,16 @@ const CSV_ALIASES: Record<string, string[]> = {
  * CSV 历史 K 线解析器：表头别名映射、分隔符探测、逐行校验。
  * 时间支持 Unix 秒/毫秒与 ISO 日期；重复时间戳保留最后一行并计数警告；
  * 结果按时间升序。任何一行 OHLC 不合法直接抛带行号的中文错误，不静默丢行。
+ * 行数上限 200000 行（ETH 1h 全历史 78569 行可整段导入）；无引号的常规
+ * OHLCV 按 5000 行分片逐行解析，不再把整表建成 string[][] 占内存，
+ * 含引号字段（可能跨行）才回退 csv-parse 全量解析，校验口径一致。
  */
 export class CsvCandleParser {
+  /** 数据行上限（不含表头）：覆盖 1h 全历史并留余量，防超大文件打爆内存。 */
+  public static readonly maxDataRows = 200_000;
+  /** 分片行数：逐片解析校验，峰值内存只与分片和结果数组有关。 */
+  private static readonly chunkRows = 5_000;
+
   public static parse(content: string): { candles: Candle[]; warnings: string[] } {
     const text = content.replace(/^\uFEFF/, "").trim();
     if (!text) throw new Error("CSV 内容为空，请选择包含历史 K 线的文件");
@@ -214,22 +241,36 @@ export class CsvCandleParser {
     const delimiter = ["\t", ";", ","].sort(
       (a, b) => firstLine.split(b).length - firstLine.split(a).length,
     )[0] ?? ",";
-    let rows: string[][];
-    try {
-      rows = parse(text, {
-        bom: true,
-        delimiter,
-        skip_empty_lines: true,
-        trim: true,
-        relax_column_count: true,
-      }) as string[][];
-    } catch (error) {
-      throw new Error(`CSV 解析失败：${error instanceof Error ? error.message : String(error)}`);
+    // 行来源统一成「按下标取一行单元格」：含引号走 csv-parse 全量，
+    // 否则只切行字符串、分片时才逐行 split，避免整表二维数组。
+    let rowCount: number;
+    let rowAt: (index: number) => string[];
+    if (text.includes('"')) {
+      let rows: string[][];
+      try {
+        rows = parse(text, {
+          bom: true,
+          delimiter,
+          skip_empty_lines: true,
+          trim: true,
+          relax_column_count: true,
+        }) as string[][];
+      } catch (error) {
+        throw new Error(`CSV 解析失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+      rowCount = rows.length;
+      rowAt = (index) => rows[index] ?? [];
+    } else {
+      const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+      rowCount = lines.length;
+      rowAt = (index) => (lines[index] ?? "").split(delimiter).map((cell) => cell.trim());
     }
-    if (rows.length < 2) throw new Error("CSV 至少需要表头加一行数据");
-    if (rows.length > 20_001) throw new Error("CSV 数据行超过 20000 行上限，请缩小时间范围后重试");
+    if (rowCount < 2) throw new Error("CSV 至少需要表头加一行数据");
+    if (rowCount - 1 > CsvCandleParser.maxDataRows) {
+      throw new Error(`CSV 数据行超过 ${CsvCandleParser.maxDataRows} 行上限，请缩小时间范围后重试`);
+    }
 
-    const header = (rows[0] ?? []).map((cell) => String(cell).trim().toLowerCase());
+    const header = rowAt(0).map((cell) => String(cell).trim().toLowerCase());
     const columnOf = (field: string): number => {
       const aliases = CSV_ALIASES[field] ?? [field];
       return header.findIndex((name) => aliases.includes(name));
@@ -251,8 +292,11 @@ export class CsvCandleParser {
 
     const byTimestamp = new Map<number, Candle>();
     let duplicates = 0;
-    for (let rowIndex = 1; rowIndex < rows.length; rowIndex += 1) {
-      const row = rows[rowIndex] ?? [];
+    // 分片逐行解析校验：每片 5000 行，行号口径与整表解析一致（表头为第 1 行）。
+    for (let chunkStart = 1; chunkStart < rowCount; chunkStart += CsvCandleParser.chunkRows) {
+    const chunkEnd = Math.min(rowCount, chunkStart + CsvCandleParser.chunkRows);
+    for (let rowIndex = chunkStart; rowIndex < chunkEnd; rowIndex += 1) {
+      const row = rowAt(rowIndex);
       const line = rowIndex + 1;
       const rawTime = String(row[columns.timestamp] ?? "").trim();
       const numericTime = Number(rawTime);
@@ -280,6 +324,7 @@ export class CsvCandleParser {
       if (candle.volume < 0) throw new Error(`CSV 第 ${line} 行成交量不能为负`);
       if (byTimestamp.has(candle.timestamp)) duplicates += 1;
       byTimestamp.set(candle.timestamp, candle);
+    }
     }
     const candles = [...byTimestamp.values()].sort((a, b) => a.timestamp - b.timestamp);
     const warnings = duplicates > 0 ? [`CSV 有 ${duplicates} 行重复时间戳，已保留每组最后一行`] : [];
@@ -371,6 +416,7 @@ export class HistoryBacktestEngine {
     let latestTrendFilter: boolean | null = null;
 
     const allCloses = candles.map((candle) => candle.close);
+    let optimalStoppingExits = 0;
     let varBlockedSignals = 0;
     let kellyBlockedSignals = 0;
     let garchScaledEntries = 0;
@@ -504,12 +550,22 @@ export class HistoryBacktestEngine {
         instance.type, candle,
         instance.type === "gushi-ma" ? candles
           : instance.type === "ou-mean-reversion" ? candles.slice(Math.max(0, index + 1 - 600), index + 1)
-          : candles.slice(0, index + 1),
+          // MACD+KDJ 只喂最近 1000 根：指标递推种子影响按 (1-α)^n 衰减，
+          // 1000 根后与全历史逐位差可忽略；全历史逐根重算为 O(n²)，
+          // 1h 全历史 78569 根会卡死。实盘只加载 300 根，回测窗口仍更长。
+          : candles.slice(Math.max(0, index + 1 - 1000), index + 1),
         {
           lookbackBars: instance.ouLookbackBars,
           entryZ: instance.ouEntryZ,
           exitZ: instance.ouExitZ,
           maxHalfLifeBars: instance.ouMaxHalfLifeBars,
+        },
+        {
+          volumeMultiplier: instance.macdKdjVolumeMultiplier,
+          kdjOversold: instance.macdKdjKdjOversold,
+          jOversold: instance.macdKdjJOversold,
+          requireDifPositive: instance.macdKdjRequireDifPositive,
+          requireKdjOversold: instance.macdKdjRequireKdjOversold,
         },
       );
       if (instance.type === "macd-kdj-momentum") {
@@ -537,6 +593,26 @@ export class HistoryBacktestEngine {
             action: "ignored", executed: false,
             reason: position ? "已在等待平仓，本次卖出形态不重复执行" : "无持仓，卖出形态未平仓", price: candle.close,
           });
+        }
+      }
+      // 最优停止可选出场（默认关）：收盘评估、下一根开盘平仓，与卖出信号同口径；
+      // 已有排队平仓时不重复触发，硬止损在盘中已优先处理。
+      if (options.optimalStopping && position && !pendingExit) {
+        const stopping = OptimalStoppingExit.evaluate(
+          allCloses.slice(Math.max(0, index + 1 - 200), index + 1),
+          position.entryPrice,
+          index - position.entryBarIndex,
+          { ...defaultOptimalStoppingConfig, enabled: true },
+        );
+        if (stopping?.shouldExit) {
+          pendingExit = stopping.reason;
+          optimalStoppingExits += 1;
+          pendingExitSignal = {
+            timestamp: candle.timestamp, side: "SELL", signal: "最优停止出场",
+            action: "queued-exit", executed: false,
+            reason: `${stopping.reason}，下一根开盘平仓`, price: candle.close,
+          };
+          signals.push(pendingExitSignal);
         }
       }
       if (buy) {
@@ -696,6 +772,11 @@ export class HistoryBacktestEngine {
         ouEntryZ: instance.ouEntryZ,
         ouExitZ: instance.ouExitZ,
         ouMaxHalfLifeBars: instance.ouMaxHalfLifeBars,
+        macdKdjVolumeMultiplier: instance.macdKdjVolumeMultiplier,
+        macdKdjKdjOversold: instance.macdKdjKdjOversold,
+        macdKdjJOversold: instance.macdKdjJOversold,
+        macdKdjRequireDifPositive: instance.macdKdjRequireDifPositive,
+        macdKdjRequireKdjOversold: instance.macdKdjRequireKdjOversold,
         kalmanSmoothing: instance.kalmanSmoothing,
       },
       source,
@@ -739,6 +820,12 @@ export class HistoryBacktestEngine {
         garchScaledEntries,
         evt: EvtTailRisk.estimate(allCloses, 5000),
         kalmanFilter: options.kalmanFilter === true,
+        // 蒙特卡洛稳健性：对本次权益曲线区块自助重采样，只展示分布不改交易。
+        monteCarlo: MonteCarloResampler.fromEquity(
+          equity.map((point) => point.equity), initialCapital,
+          options.monteCarloPaths === undefined ? {} : { paths: options.monteCarloPaths },
+        ),
+        optimalStopping: { enabled: options.optimalStopping === true, exits: optimalStoppingExits },
       },
       openPosition,
       latest,
@@ -754,12 +841,16 @@ export class HistoryBacktestEngine {
         "回测结束未平仓位不强制平仓，按最后收盘价盯市计入权益",
         "评价指标：夏普/信息比率按根收益年化（无风险利率 0，信息比率基准为同期买入持有）；Calmar=年化收益/最大回撤；Deflated Sharpe 按调参尝试次数打折，>95% 可信、50%~95% 存疑、<50% 疑似过拟合",
         mathRisk.garchEnabled || mathRisk.kellyEnabled || mathRisk.varEnabled
-          ? `数学风控已在回测内启用（GARCH ${mathRisk.garchEnabled ? `开·目标波动 ${mathRisk.garchTargetVolPct}%/回看 ${mathRisk.garchLookbackBars} 根` : "关"}；Kelly ${mathRisk.kellyEnabled ? "开·半 Kelly 上限、样本<30 不约束" : "关"}；VaR ${mathRisk.varEnabled ? `开·99% 历史模拟/限额 ${mathRisk.varLimitPct}% 权益/回看 ${mathRisk.varLookbackBars} 根` : "关"}），定仓/预检与实盘同一函数，拦截与降仓原因见信号明细`
+          ? `数学风控已在回测内启用（GARCH ${mathRisk.garchEnabled ? `开·目标波动 ${mathRisk.garchTargetVolPct}%/回看 ${mathRisk.garchLookbackBars} 根` : "关"}；Kelly ${mathRisk.kellyEnabled ? "开·半 Kelly 上限、样本<30 不约束、上限为 0 按 5% 下限探仓自愈" : "关"}；VaR ${mathRisk.varEnabled ? `开·99% 历史模拟/限额 ${mathRisk.varLimitPct}% 权益/回看 ${mathRisk.varLookbackBars} 根` : "关"}），定仓/预检与实盘同一函数，拦截与降仓原因见信号明细`
           : "数学风控（GARCH/Kelly/VaR）本次回测未启用，仓位为实例固定比例；勾选后可与实盘同口径对比",
         options.kalmanFilter
           ? "卡尔曼信号平滑已开启（数学模型预处理层，策略无关）：本实例信号输入经局部线性趋势卡尔曼平滑，成交与止损仍用真实价格；与关闭时对比看假突破与回撤变化"
           : "卡尔曼信号平滑未开启：信号输入为原始 K 线（策略实例表单/回测弹窗可开，默认关）",
         "EVT 尾部风险为广义帕累托外推的 99.9% 单根损失量级，只展示不拦截；与历史最大单根损失对照看合理性",
+        "蒙特卡洛稳健性：对权益曲线逐根收益做区块自助重采样（默认 1000 条路径、区块 10 根、固定种子可复现），报告最终收益与最大回撤的 p5/p25/p50/p75/p95 分位数；分布越宽、亏损概率越高，单条历史路径越不可靠",
+        options.optimalStopping
+          ? "最优停止出场已开启（仅回测对比）：浮盈越过 1.5σ√H 止盈边界且漂移衰竭、或动量转负时提前止盈，下一根开盘成交；硬止损仍优先，不进实盘"
+          : "最优停止出场未开启（默认关）：勾选后可对比提前止盈对收益/回撤的影响，不进实盘",
         "回测只模拟，不会下真实单；全局设置开关与 AI 审核不在回测内，实盘下单仍受其约束",
       ],
       warnings,

@@ -97,6 +97,13 @@ function candlesFromCloses(closes: number[]): Candle[] {
     stopLossPct: 0.08, trailingStopPct: 0.08,
   });
   assert.ok(defaults.every((item) => item.kalmanSmoothing === false), "默认实例平滑全关");
+  // MACD+KDJ 入场条件旧存储缺字段回退原硬条件，默认实例同样不变。
+  const macdInput = StrategyInstanceModel.validateInput(base);
+  assert.equal(macdInput.macdKdjVolumeMultiplier, 1.2);
+  assert.equal(macdInput.macdKdjRequireDifPositive, true);
+  assert.equal(macdInput.macdKdjRequireKdjOversold, true);
+  assert.ok(defaults.every((item) => item.macdKdjRequireDifPositive && item.macdKdjRequireKdjOversold), "默认实例 MACD 硬条件不变");
+  assert.throws(() => StrategyInstanceModel.validateInput({ ...base, macdKdjVolumeMultiplier: 0 }));
   const settings = GlobalTradingSettingsModel.fromStored({ kalmanEnabled: true }) as unknown as Record<string, unknown>;
   assert.equal(settings.kalmanEnabled, undefined, "全局设置已无卡尔曼开关");
 }

@@ -171,13 +171,4 @@ export class StrategyRegistry {
     this.registeredIds.length = 0;
   }
 
-  /**
-   * 创建全局单例注册中心
-   */
-  static createGlobal(): StrategyRegistry {
-    return new StrategyRegistry();
-  }
 }
-
-/** 全局策略注册中心单例 */
-export const globalRegistry = StrategyRegistry.createGlobal();

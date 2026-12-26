@@ -35,6 +35,12 @@ interface StrategyInstanceFormState {
   ouEntryZ: string;
   ouExitZ: string;
   ouMaxHalfLifeBars: string;
+  /** MACD+KDJ 入场条件（仅该类型展示/生效）：量能倍数、K/J 超卖阈值与两个放宽开关，默认原硬条件。 */
+  macdKdjVolumeMultiplier: string;
+  macdKdjKdjOversold: string;
+  macdKdjJOversold: string;
+  macdKdjRequireDifPositive: boolean;
+  macdKdjRequireKdjOversold: boolean;
   /** 卡尔曼信号平滑（数学模型预处理层，全类型通用）：只平滑信号输入，默认关。 */
   kalmanSmoothing: boolean;
   saving: boolean;
@@ -66,6 +72,11 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
           ouEntryZ: String(editing.ouEntryZ ?? 2),
           ouExitZ: String(editing.ouExitZ ?? 0),
           ouMaxHalfLifeBars: String(editing.ouMaxHalfLifeBars ?? 30),
+          macdKdjVolumeMultiplier: String(editing.macdKdjVolumeMultiplier ?? 1.2),
+          macdKdjKdjOversold: String(editing.macdKdjKdjOversold ?? 35),
+          macdKdjJOversold: String(editing.macdKdjJOversold ?? 20),
+          macdKdjRequireDifPositive: editing.macdKdjRequireDifPositive !== false,
+          macdKdjRequireKdjOversold: editing.macdKdjRequireKdjOversold !== false,
           kalmanSmoothing: editing.kalmanSmoothing === true,
           saving: false,
           error: null,
@@ -83,6 +94,11 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
           ouEntryZ: "2",
           ouExitZ: "0",
           ouMaxHalfLifeBars: "30",
+          macdKdjVolumeMultiplier: "1.2",
+          macdKdjKdjOversold: "35",
+          macdKdjJOversold: "20",
+          macdKdjRequireDifPositive: true,
+          macdKdjRequireKdjOversold: true,
           kalmanSmoothing: false,
           saving: false,
           error: null,
@@ -113,6 +129,11 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
       ouEntryZ: Number(s.ouEntryZ),
       ouExitZ: Number(s.ouExitZ),
       ouMaxHalfLifeBars: Number(s.ouMaxHalfLifeBars),
+      macdKdjVolumeMultiplier: Number(s.macdKdjVolumeMultiplier),
+      macdKdjKdjOversold: Number(s.macdKdjKdjOversold),
+      macdKdjJOversold: Number(s.macdKdjJOversold),
+      macdKdjRequireDifPositive: s.macdKdjRequireDifPositive,
+      macdKdjRequireKdjOversold: s.macdKdjRequireKdjOversold,
       kalmanSmoothing: s.kalmanSmoothing,
     };
   }
@@ -206,7 +227,35 @@ export class StrategyInstanceForm extends Component<StrategyInstanceFormProps, S
                 </div>
               </>
             )}
+            {s.type === "macd-kdj-momentum" && (
+              <>
+                <div className="field">
+                  <label>量能确认倍数（×前20根均量）</label>
+                  <input className="input" inputMode="decimal" value={s.macdKdjVolumeMultiplier} onChange={(e) => this.setState({ macdKdjVolumeMultiplier: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>K 超卖阈值</label>
+                  <input className="input" inputMode="decimal" value={s.macdKdjKdjOversold} onChange={(e) => this.setState({ macdKdjKdjOversold: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>J 超卖阈值</label>
+                  <input className="input" inputMode="decimal" value={s.macdKdjJOversold} onChange={(e) => this.setState({ macdKdjJOversold: e.target.value })} />
+                </div>
+              </>
+            )}
           </div>
+          {s.type === "macd-kdj-momentum" && (
+            <>
+              <label className="small" style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
+                <input type="checkbox" checked={s.macdKdjRequireDifPositive} onChange={(e) => this.setState({ macdKdjRequireDifPositive: e.target.checked })} />
+                <span>入场要求 DIF&gt;0（默认开=原硬条件；关=放宽，ETH 回测单独去掉只多 0~3 笔，先回测再改实盘）</span>
+              </label>
+              <label className="small" style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
+                <input type="checkbox" checked={s.macdKdjRequireKdjOversold} onChange={(e) => this.setState({ macdKdjRequireKdjOversold: e.target.checked })} />
+                <span>入场要求 KDJ 超卖（默认开=原硬条件；关=只看金叉，ETH 1d/4h 交易大增但 1h 转负，先回测再改实盘）</span>
+              </label>
+            </>
+          )}
           <label className="small" style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
             <input type="checkbox" checked={s.kalmanSmoothing} onChange={(e) => this.setState({ kalmanSmoothing: e.target.checked })} />
             <span>卡尔曼信号平滑（数学模型预处理层，策略无关）：信号输入先经卡尔曼滤波平滑再喂策略，只平滑输入、不改规则/成交价/止损。默认关，先历史回测对比再开实盘。</span>

@@ -16,6 +16,7 @@ import { FormatService } from "../services/FormatService.js";
 import { MathFormat } from "./MathFormat.js";
 import { MATH_STRATEGY_NAMES } from "./types.js";
 import { DashboardStateDefaults } from "../services/DashboardStateDefaults.js";
+import { ResearchModelsCard } from "./ResearchModelsCard.js";
 
 interface MathModelsPanelProps {
   state: DashboardState;
@@ -115,6 +116,8 @@ export class MathModelsPanel extends Component<MathModelsPanelProps> {
             <ModelRow label="评估实例" value={ou.instanceName} />
             <div className="mm-reason">{ou.reason}</div>
           </ModelCard>
+
+          <ResearchModelsCard />
 
           <ModelCard title="Kelly 半 Kelly 上限" badge={MathFormat.onOff(settings.kellyEnabled)} badgeOn={settings.kellyEnabled}>
             {math.kelly.map((item) => (

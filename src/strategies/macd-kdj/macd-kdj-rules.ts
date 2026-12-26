@@ -40,8 +40,10 @@ public static evaluateMacdKdj(candles: Candle[], config: MacdKdjStrategyConfig):
     averageVolume = candles.slice(index - config.volumePeriod, index).reduce((sum, candle) => sum + candle.volume, 0) / config.volumePeriod;
   }
   const volumeConfirmed = currentCandle.volume > averageVolume * config.volumeMultiplier;
-  const macdTrend = currentMacd.dif > currentMacd.dea && currentMacd.dif > 0 && currentMacd.histogram > previousMacd.histogram;
-  const kdjTiming = (currentKdj.j < config.jOversold || currentKdj.k < config.kdjOversold) && previousKdj.k <= previousKdj.d && currentKdj.k > currentKdj.d;
+  // 放宽开关（实例可调、默认全开=原硬条件）：requireDifPositive 关=不要求 DIF>0，
+  // requireKdjOversold 关=KDJ 只看金叉不看超卖。ETH 回测无变体三周期达线，默认不变。
+  const macdTrend = currentMacd.dif > currentMacd.dea && (!config.requireDifPositive || currentMacd.dif > 0) && currentMacd.histogram > previousMacd.histogram;
+  const kdjTiming = (!config.requireKdjOversold || currentKdj.j < config.jOversold || currentKdj.k < config.kdjOversold) && previousKdj.k <= previousKdj.d && currentKdj.k > currentKdj.d;
   const emaTrend = currentCandle.close > ema20;
   const score = (currentMacd.dif > currentMacd.dea ? 1 : 0) + (currentMacd.dif > 0 ? 1 : 0) + (currentMacd.histogram > previousMacd.histogram ? 1 : 0) + (currentKdj.k > currentKdj.d ? 1 : 0) + (currentKdj.j < config.jOversold ? 1 : 0) + (currentKdj.k < config.kdjOversold ? 1 : 0) + (emaTrend ? 2 : 0) + (volumeConfirmed ? 2 : 0);
   return { ema20, macd: currentMacd, previousMacd, kdj: currentKdj, previousKdj, volumeAverage: averageVolume, volumeConfirmed, atr: atrValue, score, hardConditions: { macdTrend, emaTrend, kdjTiming, volume: volumeConfirmed } };

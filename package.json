@@ -6,12 +6,13 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc && cp src/persistence/postgres-schema.sql dist/persistence/postgres-schema.sql && npm run build:web",
-    "build:web": "vite build",
+    "typecheck:web": "tsc -p tsconfig.web.json --noEmit",
+    "build:web": "npm run typecheck:web && vite build",
     "start": "npm run build && node dist/dashboard/dashboard-server.js",
     "dev": "node scripts/dev.mjs",
     "backtest": "tsx src/index.ts",
     "okx-live": "tsx src/index.ts okx-live",
-    "test": "tsc --noEmit && tsx src/ai/langchain-advisor.test.ts && tsx src/strategies/strategy.test.ts && tsx src/backtest/history-backtest.test.ts && tsx src/math-models/math-risk.test.ts && tsx src/math-models/math2.test.ts"
+    "test": "tsc --noEmit && tsx src/ai/langchain-advisor.test.ts && tsx src/strategies/strategy.test.ts && tsx src/backtest/history-backtest.test.ts && tsx src/math-models/math-risk.test.ts && tsx src/math-models/math2.test.ts && tsx src/math-models/math-future.test.ts"
   },
   "keywords": [],
   "author": "",
@@ -26,7 +27,6 @@
     "@vitejs/plugin-react": "^6.1.0",
     "tsx": "^4.23.12",
     "typescript": "^7.0.2",
-    "unocss": "^66.8.1",
     "vite": "^8.2.2",
     "ws": "^8.21.3"
   },

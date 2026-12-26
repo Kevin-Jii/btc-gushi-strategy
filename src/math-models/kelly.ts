@@ -36,7 +36,7 @@ export class KellySizer {
     if (avgWin <= 0) {
       return {
         samples, winRatePct, payoffRatio: 0, fullKellyFraction: 0, halfKellyCapFraction: 0,
-        note: `Kelly 上限为 0：近 ${samples} 笔无盈利交易（胜率 ${winRatePct.toFixed(1)}%），数学上不该下注`,
+        note: `Kelly 原始上限为 0：近 ${samples} 笔无盈利交易（胜率 ${winRatePct.toFixed(1)}%），数学上不该下注；定仓层按 5% 下限小仓探仓自愈，样本恢复后自动解除`,
       };
     }
     if (avgLoss <= 0) {
@@ -53,7 +53,7 @@ export class KellySizer {
     return {
       samples, winRatePct, payoffRatio, fullKellyFraction: fullKelly, halfKellyCapFraction: halfCap,
       note: fullKelly <= 0
-        ? `Kelly 上限为 0：胜率 ${winRatePct.toFixed(1)}%、赔率 ${payoffRatio.toFixed(2)}，f*=${(fullKelly * 100).toFixed(1)}% ≤ 0，数学上不该下注`
+        ? `Kelly 原始上限为 0：胜率 ${winRatePct.toFixed(1)}%、赔率 ${payoffRatio.toFixed(2)}，f*=${(fullKelly * 100).toFixed(1)}% ≤ 0，数学上不该下注；定仓层按 5% 下限小仓探仓自愈，样本恢复后自动解除`
         : `Kelly 半 Kelly 上限 ${(halfCap * 100).toFixed(1)}%（胜率 ${winRatePct.toFixed(1)}%、赔率 ${payoffRatio.toFixed(2)}、样本 ${samples} 笔）`,
     };
   }

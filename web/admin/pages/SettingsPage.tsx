@@ -17,6 +17,7 @@ import { ApiClient } from "../services/ApiClient.js";
 import { GlassCard } from "../components/GlassCard.js";
 import { SettingToggle } from "../components/SettingToggle.js";
 import { DashboardStateDefaults } from "../services/DashboardStateDefaults.js";
+import { VarLimitAdvisor } from "../math-models/VarLimitAdvisor.js";
 
 interface SettingsPageProps {
   state: DashboardState;
@@ -77,7 +78,7 @@ const MATH_FIELDS: Array<{
     key: "varLimitPct",
     label: "单笔 VaR 限额（% 权益）",
     unit: "% 权益",
-    description: "预估单笔 99% VaR 超过此比例拦截开仓。ETH 验收：10% 在 1d 周期误拦严重，长周期慎开或调大限额。",
+    description: "预估单笔 99% VaR 超过此比例拦截开仓。限额须按周期分档（见下方建议行）：1h 约 6%、4h 约 12%、1d 约 26%（名义/权益 1.5x 基准），统一 10% 在 1d/4h 误拦严重。",
   },
   {
     key: "varLookbackBars",
@@ -347,7 +348,7 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
           {MATH_FIELDS.slice(0, 2).map((field) => this.renderMathNumber(field, settings))}
           <SettingToggle
             label="Kelly 半 Kelly 仓位上限"
-            description="按策略历史胜率/赔率算仓位上限，与实例仓位取小；已平仓样本 <30 笔不约束并在日志明示。注意：上限算出为 0 时会拦截一切新开仓且不会自愈（无新交易就没有新样本），需人工关闭本开关恢复。实盘样本按已实现价格收益×杠杆近似保证金收益。"
+            description="按策略历史胜率/赔率算仓位上限，与实例仓位取小；已平仓样本 <30 笔不约束并在日志明示。上限算出为 0 时按 5% 保证金下限小仓探仓自愈（不再锁死）：新成交进入滚动样本，胜率/赔率恢复后上限自动转正并解除下限，每次探仓写日志。实盘样本按已实现价格收益×杠杆近似保证金收益。"
             checked={settings.kellyEnabled}
             busy={busy}
             onChange={this.toggle("kellyEnabled", "Kelly 半 Kelly 仓位上限")}
@@ -373,6 +374,23 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
             onChange={this.toggle("varEnabled", "VaR/CVaR 事前限额")}
           />
           {MATH_FIELDS.slice(2).map((field) => this.renderMathNumber(field, settings))}
+          <div className="setting-row">
+            <div className="setting-text">
+              <div className="setting-label">
+                VaR 限额周期分档建议（当前 {runtime.mathRisk.interval}）
+                <span className="badge">建议 {VarLimitAdvisor.suggestedLimitPct(runtime.mathRisk.interval)}% 权益</span>
+              </div>
+              <div className="small muted">{VarLimitAdvisor.hint(runtime.mathRisk.interval)}切换图表周期后建议值随周期变化；点右侧按钮才写入限额，不自动改已存设置。</div>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || settings.varLimitPct === VarLimitAdvisor.suggestedLimitPct(runtime.mathRisk.interval)}
+              onClick={() => void this.save("varLimitPct", { varLimitPct: VarLimitAdvisor.suggestedLimitPct(runtime.mathRisk.interval) })}
+            >
+              应用建议值
+            </button>
+          </div>
           <div className="setting-row">
             <div className="setting-text">
               <div className="setting-label">

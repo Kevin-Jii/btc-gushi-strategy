@@ -12,6 +12,7 @@ import type { GlobalTradingSettings, StrategyInstanceView } from "../../../src/d
 import type { ApiClient, StrategyBacktestResult } from "../services/ApiClient.js";
 import { FormatService } from "../services/FormatService.js";
 import { DashboardStateDefaults } from "../services/DashboardStateDefaults.js";
+import { MonteCarloSummaryCard } from "../math-models/MonteCarloSummaryCard.js";
 
 interface StrategyBacktestPanelProps {
   api: ApiClient;
@@ -43,6 +44,8 @@ interface StrategyBacktestPanelState {
   mathVar: boolean;
   /** 卡尔曼信号平滑勾选（策略无关预处理）：初始跟随该实例开关，只影响本次回测。 */
   kalmanFilter: boolean;
+  /** 最优停止可选出场勾选：默认关，只影响本次回测对比，不进实盘。 */
+  optimalStopping: boolean;
   running: boolean;
   error: string | null;
   result: StrategyBacktestResult | null;
@@ -110,17 +113,35 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
     mathKelly: false,
     mathVar: false,
     kalmanFilter: false,
+    optimalStopping: false,
     running: false,
     error: null,
     result: null,
   };
 
-  /** 读取 CSV 文件文本；列映射与逐行校验在后端，错误原样回显。 */
+  /**
+   * 分片读取 CSV 文件文本（1h 全历史约 6.4MB/78569 行）：每片 1MB 解码后
+   * 让出主线程，避免整文件同步解码卡住弹窗；列映射与逐行校验在后端
+   * （上限 200000 行分片解析），错误原样回显。文件上限 12MB 与后端
+   * 16MB 请求体上限留余量，超限前端先拦并明示。
+   */
   private pickCsv = async (file: File | undefined): Promise<void> => {
     if (!file) return;
+    if (file.size > 12 * 1024 * 1024) {
+      this.setState({ error: "CSV 文件超过 12MB 上限，请缩小时间范围后重试（1h 全历史约 6.4MB 可整段导入）" });
+      return;
+    }
     try {
-      const text = await file.text();
-      this.setState({ csvName: file.name, csvText: text, error: null });
+      const decoder = new TextDecoder("utf-8");
+      const parts: string[] = [];
+      const chunkBytes = 1024 * 1024;
+      for (let offset = 0; offset < file.size; offset += chunkBytes) {
+        const buffer = await file.slice(offset, offset + chunkBytes).arrayBuffer();
+        parts.push(decoder.decode(buffer, { stream: offset + chunkBytes < file.size }));
+        // 每片让出主线程一帧，长文件读取不冻结弹窗。
+        await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+      }
+      this.setState({ csvName: file.name, csvText: parts.join(""), error: null });
     } catch {
       this.setState({ error: "读取 CSV 文件失败，请重新选择" });
     }
@@ -179,6 +200,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
         trialCount: Number(s.trialCount),
         mathRisk: { garchEnabled: s.mathGarch, kellyEnabled: s.mathKelly, varEnabled: s.mathVar },
         kalmanFilter: s.kalmanFilter,
+        optimalStopping: s.optimalStopping,
       });
       this.setState({ result });
     } catch (error) {
@@ -192,12 +214,19 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
   private equityChart(result: StrategyBacktestResult): ReactElement {
     const points = result.equity ?? [];
     if (points.length < 2) return <div className="empty">权益数据不足</div>;
-    const values = points.map((point) => point.equity);
-    const min = Math.min(...values);
-    const max = Math.max(...values);
+    // 长历史（1h 全历史 78569 点）先抽稀到约 1000 点再拼路径，
+    // min/max 用循环求（展开 7.8 万个参数会爆栈）；抽稀只影响画线不改数据。
+    let min = Number.POSITIVE_INFINITY;
+    let max = Number.NEGATIVE_INFINITY;
+    for (const point of points) {
+      if (point.equity < min) min = point.equity;
+      if (point.equity > max) max = point.equity;
+    }
     const span = max - min || 1;
-    const path = points.map((point, index) => {
-      const x = (index / (points.length - 1)) * 100;
+    const stride = Math.max(1, Math.ceil(points.length / 1000));
+    const sampled = points.filter((_, index) => index % stride === 0 || index === points.length - 1);
+    const path = sampled.map((point, index) => {
+      const x = (index / (sampled.length - 1)) * 100;
       const y = 36 - ((point.equity - min) / span) * 32;
       return `${index === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`;
     }).join(" ");
@@ -305,7 +334,7 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
               </>
             ) : (
               <div className="field">
-                <label>CSV 文件（timestamp/time, open, high, low, close, volume）</label>
+                <label>CSV 文件（timestamp/time, open, high, low, close, volume；上限 200000 行，1h 全历史可整段导入）</label>
                 <input
                   className="input"
                   type="file"
@@ -350,6 +379,10 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
                   <input type="checkbox" checked={s.kalmanFilter} onChange={(e) => this.setState({ kalmanFilter: e.target.checked })} />
                   {" "}卡尔曼信号平滑（预处理层，只平滑信号输入）
                 </label>
+                <label className="small">
+                  <input type="checkbox" checked={s.optimalStopping} onChange={(e) => this.setState({ optimalStopping: e.target.checked })} />
+                  {" "}最优停止出场（默认关，提前止盈对比，不进实盘）
+                </label>
               </div>
             </div>
           </div>
@@ -389,6 +422,8 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
                 <div><span>数学风控动作</span><strong>GARCH 降仓 {result.summary.garchScaledEntries} 次</strong><small>Kelly 拦截 {result.summary.kellyBlockedSignals} · VaR 拦截 {result.summary.varBlockedSignals}（原因见信号明细）{result.summary.kalmanFilter ? " · 卡尔曼信号平滑开" : ""}</small></div>
                 <div><span>EVT 尾部风险（只展示）</span><strong>{evtSummary === null ? "样本不足" : `99.9% 单根损失约 ${evtSummary.var999Pct.toFixed(1)}%`}</strong><small>{evtSummary === null ? "样本不足以拟合尾部，不展示假数字" : `GPD 外推 ξ=${evtSummary.shapeXi.toFixed(2)} · 99% VaR ${evtSummary.var99Pct.toFixed(1)}% · 历史最大单根损失 ${evtSummary.maxObservedLossPct.toFixed(1)}%`}</small></div>
               </div>
+
+              <MonteCarloSummaryCard monteCarlo={result.summary.monteCarlo} optimalStopping={result.summary.optimalStopping} />
 
               {result.openPosition && (
                 <div className="small muted">

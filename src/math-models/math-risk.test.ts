@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import {
-  BacktestMetrics, EntrySizer, GarchVolatility, HistoricalVar, KellySizer, Stats,
+  BacktestMetrics, EntrySizer, GarchVolatility, HistoricalVar, KellySizer, Stats, VarLimitAdvisor,
   type MathRiskSettings,
 } from "./index.js";
 
@@ -114,7 +114,7 @@ function closesFromReturns(start: number, returns: number[]): number[] {
   assert.equal(HistoricalVar.estimate([100, 99, 98], 250), null, "样本不足不估 VaR");
 }
 
-// EntrySizer：全关时仓位不变；VaR 限额极低时拦截；Kelly 上限为 0 时拦截。
+// EntrySizer：全关时仓位不变；VaR 限额极低时拦截；Kelly 上限为 0 时下限探仓自愈。
 {
   const closes = closesFromReturns(100, seededReturns(300, 0.04));
   const off = EntrySizer.plan({
@@ -130,12 +130,28 @@ function closesFromReturns(start: number, returns: number[]): number[] {
   assert.equal(varBlocked.allowed, false, "VaR 超限拦截");
   assert.ok(varBlocked.blockReason?.includes("VaR"), "拦截原因明示 VaR");
 
-  const kellyBlocked = EntrySizer.plan({
+  const kellyFloor = EntrySizer.plan({
     settings: { ...baseSettings, kellyEnabled: true },
     instanceFraction: 0.5, leverage: 3, interval: "1d", closes,
     tradeReturns: [...Array.from({ length: 29 }, () => 0.2592), ...Array.from({ length: 71 }, () => -0.24)],
   });
-  assert.equal(kellyBlocked.allowed, false, "Kelly 上限为 0 拦截");
+  assert.equal(kellyFloor.allowed, true, "Kelly 上限为 0 不再锁死拦截");
+  assert.equal(kellyFloor.marginFraction, 0.05, "Kelly 上限为 0 按 5% 下限探仓");
+  assert.ok(kellyFloor.notes.some((note) => note.includes("自愈下限探仓")), "探仓有日志说明");
+  // 样本恢复自动解除：探仓新成交以盈利进入滚动样本后，上限转正、下限解除。
+  const recoveredReturns = [
+    ...Array.from({ length: 29 }, () => 0.2592),
+    ...Array.from({ length: 41 }, () => -0.24),
+    ...Array.from({ length: 30 }, () => 0.6),
+  ];
+  const recovered = EntrySizer.plan({
+    settings: { ...baseSettings, kellyEnabled: true },
+    instanceFraction: 0.5, leverage: 3, interval: "1d", closes,
+    tradeReturns: recoveredReturns,
+  });
+  assert.equal(recovered.allowed, true);
+  assert.ok(recovered.marginFraction > 0.05, "样本恢复后上限转正、下限自动解除");
+  assert.ok(!recovered.notes.some((note) => note.includes("自愈下限探仓")), "恢复后不再探仓");
 
   const garchScaled = EntrySizer.plan({
     settings: { ...baseSettings, garchEnabled: true, garchTargetVolPct: 30 },
@@ -148,5 +164,16 @@ function closesFromReturns(start: number, returns: number[]): number[] {
 // 正态分位抽查：Φ^-1(0.975) ≈ 1.96。
 assert.ok(Math.abs(Stats.normalQuantile(0.975) - 1.96) < 0.01, "正态分位抽查");
 assert.ok(Math.abs(Stats.normalCdf(1.96) - 0.975) < 0.001, "正态 CDF 抽查");
+
+// VaR 限额周期分档：长周期建议值显著大于短周期，名义倍数等比缩放，钳制在校验范围。
+{
+  assert.equal(VarLimitAdvisor.suggestedLimitPct("1h"), 6);
+  assert.equal(VarLimitAdvisor.suggestedLimitPct("4h"), 12);
+  assert.equal(VarLimitAdvisor.suggestedLimitPct("1d"), 26);
+  assert.ok(VarLimitAdvisor.suggestedLimitPct("15m") < VarLimitAdvisor.suggestedLimitPct("1h"));
+  assert.equal(VarLimitAdvisor.suggestedLimitPct("1h", 3), 12, "名义倍数翻倍建议值翻倍");
+  assert.equal(VarLimitAdvisor.suggestedLimitPct("1w"), 50, "周线钳制在上限");
+  assert.ok(VarLimitAdvisor.hint("1d").includes("26%"), "提示含建议值");
+}
 
 console.log("math-risk tests passed");

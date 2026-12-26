@@ -35,7 +35,7 @@ export interface EntrySizingPlan {
   garchScale: number;
   /** GARCH 预测年化波动率（%）；未启用/样本不足为 null。 */
   garchForecastVolPct: number | null;
-  /** Kelly 半 Kelly 上限（保证金比例）；样本不足/未启用为 null（不约束）。 */
+  /** Kelly 生效上限（保证金比例）；样本不足/未启用为 null（不约束），原始上限为 0 时为自愈下限探仓比例。 */
   kellyCapFraction: number | null;
   /** Kelly 样本笔数（已平仓交易数）。 */
   kellySamples: number;
@@ -97,6 +97,15 @@ export interface BacktestRiskMetrics {
 export const KELLY_MIN_SAMPLES = 30;
 /** Kelly 只看最近这么多笔已平仓交易，太久远的胜率不代表当前策略状态。 */
 export const KELLY_MAX_SAMPLES = 100;
+/**
+ * Kelly 上限为 0 时的自愈下限（保证金比例 5%）：旧口径直接拦截一切新开仓，
+ * 无新交易就没有新样本，滚动样本永远不更新、锁死只能人工关开关。
+ * 改为按 min(实例仓位, 5%) 小仓探仓：新成交持续进入最近 100 笔滚动样本，
+ * 胜率/赔率恢复后半 Kelly 上限自动转正并解除下限；仍为负期望时也只暴露
+ * 5% 保证金（名义 = 5%×杠杆），且每次探仓都在定仓说明里明示、写日志。
+ * Kelly 开关默认关，关时本下限不参与、行为与现状一致。
+ */
+export const KELLY_FLOOR_FRACTION = 0.05;
 /** GARCH 缩放下限：再高波动也至少保留实例仓位的 10%，防保证金过小被拒单。 */
 export const GARCH_MIN_SCALE = 0.1;
 

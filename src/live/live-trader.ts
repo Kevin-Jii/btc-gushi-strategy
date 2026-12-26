@@ -22,6 +22,24 @@ import { EntrySizer } from "../math-models/entry-sizer.js";
 
 export type { LiveTraderAction, LiveTraderOptions, LiveTraderStatus } from "./live-trader-types.js";
 
+/** 当前运行实例下发的执行参数：仓位/杠杆/止损 + OU/MACD+KDJ 入场条件 + 卡尔曼开关。 */
+export interface LiveStrategyParams {
+  positionFraction: number;
+  leverage: number;
+  stopLossPct: number;
+  trailingStopPct: number;
+  ouLookbackBars?: number;
+  ouEntryZ?: number;
+  ouExitZ?: number;
+  ouMaxHalfLifeBars?: number;
+  macdKdjVolumeMultiplier?: number;
+  macdKdjKdjOversold?: number;
+  macdKdjJOversold?: number;
+  macdKdjRequireDifPositive?: boolean;
+  macdKdjRequireKdjOversold?: boolean;
+  kalmanSmoothing?: boolean;
+}
+
 /** 将回测策略接到交易所收盘 K 线，订单状态仍以交易所返回为准。 */
 export class LiveTrader {
     private executor: OrderExecutor;
@@ -52,7 +70,7 @@ export class LiveTrader {
    * 当前运行实例的执行参数（仓位比例/杠杆/止损），由仪表盘按启用实例下发。
    * 未下发时全部回退全局配置，默认实例参数与全局一致，行为不回退。
    */
-  private readonly strategyParams: Partial<Record<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", { positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number; ouLookbackBars?: number; ouEntryZ?: number; ouExitZ?: number; ouMaxHalfLifeBars?: number; kalmanSmoothing?: boolean }>> = {};
+  private readonly strategyParams: Partial<Record<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", LiveStrategyParams>> = {};
   private readonly strategyEvaluations: Partial<Record<"gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", StrategyEvaluation>> = {};
   private positionStrategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion" | null = null;
   private readonly tradeLock = new TradeLock();
@@ -188,7 +206,7 @@ export class LiveTrader {
    * 下发某策略类型当前运行实例的执行参数；传 null 清除并回退全局配置。
    * 只影响之后的自动入场与持仓止损评估，不改已开仓位的入场价/数量。
    */
-  public setStrategyParams(strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", params: { positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number; ouLookbackBars?: number; ouEntryZ?: number; ouExitZ?: number; ouMaxHalfLifeBars?: number; kalmanSmoothing?: boolean } | null): void {
+  public setStrategyParams(strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", params: LiveStrategyParams | null): void {
     if (params) this.strategyParams[strategyId] = params;
     else delete this.strategyParams[strategyId];
     // 卡尔曼信号平滑是实例级开关（数学模型预处理层，策略无关）：
@@ -367,11 +385,19 @@ export class LiveTrader {
   /** 委托评估器对单策略做收盘评估；口径见 LiveStrategyEvaluator。 */
   private processStrategyCandle(strategyId: "gushi-ma" | "macd-kdj-momentum" | "ou-mean-reversion", candle: Candle): StrategyEvaluation | null {
     const params = this.strategyParams["ou-mean-reversion"];
+    const macdParams = this.strategyParams["macd-kdj-momentum"];
     return this.evaluator.process(strategyId, candle, this.candles, {
       lookbackBars: params?.ouLookbackBars ?? 60,
       entryZ: params?.ouEntryZ ?? 2,
       exitZ: params?.ouExitZ ?? 0,
       maxHalfLifeBars: params?.ouMaxHalfLifeBars ?? 30,
+    }, {
+      // MACD+KDJ 实例入场条件：未下发时逐项回退原硬条件默认值，行为不变。
+      volumeMultiplier: macdParams?.macdKdjVolumeMultiplier ?? 1.2,
+      kdjOversold: macdParams?.macdKdjKdjOversold ?? 35,
+      jOversold: macdParams?.macdKdjJOversold ?? 20,
+      requireDifPositive: macdParams?.macdKdjRequireDifPositive ?? true,
+      requireKdjOversold: macdParams?.macdKdjRequireKdjOversold ?? true,
     });
   }
 
