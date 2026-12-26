@@ -1,7 +1,8 @@
 /**
  * TopBar —— 后台顶部通栏 navbar（横贯窗口、在侧边栏之上，贴边粘性置顶）。
- * 职责：只放功能项——左：当前页面标题 + 交易对切换；中：最新价/涨跌/高低量；
- * 右：连接状态、环境标识（实盘警示）、更新时间、深浅主题切换。
+ * 职责：只放功能项——左：最新价/涨跌/高低量；
+ * 右：连接状态、交易对切换（币种筛选）、更新时间、深浅主题切换。
+ * 实盘标识 navbar 不再展示（左下角侧栏底部已有，避免重复）。
  * 品牌图标/标题/副标题已按用户要求删除。交易对切换走后端 /api/symbol，由 App 执行后回填。
  * 协作：由 layout/AdminLayout 渲染；数据来自 App 持有的 DashboardState。
  */
@@ -11,17 +12,10 @@ import { Moon, Sun } from "lucide-react";
 import type { DashboardState } from "../../../src/dashboard/dashboard-types.js";
 import { FormatService } from "../services/FormatService.js";
 import type { SocketStatus } from "../services/DashboardSocket.js";
-import type { AdminPage } from "./Sidebar.js";
 import { SymbolSelector } from "./SymbolSelector.js";
 import type { ApiClient } from "../services/ApiClient.js";
 
-/** 页面标题文案，与 Sidebar 导航文案保持一致。 */
-const PAGE_TITLES: Record<AdminPage, string> = {
-  overview: "总览", positions: "持仓与账户", strategy: "策略信号", ai: "AI 审核", activity: "运行日志",
-};
-
 interface TopBarProps {
-  page: AdminPage;
   state: DashboardState;
   socketStatus: SocketStatus;
   theme: "light" | "dark";
@@ -33,7 +27,7 @@ interface TopBarProps {
 
 export class TopBar extends Component<TopBarProps> {
   public render(): ReactElement {
-    const { page, state, socketStatus, theme, switching, api, onSymbolChange, onThemeToggle } = this.props;
+    const { state, socketStatus, theme, switching, api, onSymbolChange, onThemeToggle } = this.props;
     const candle = state.market.latestCandle;
     // 涨跌以当前 K 线开盘价为基准，与旧终端口径一致，避免切换周期后口径漂移。
     const change = candle?.open ? ((state.market.latestPrice - candle.open) / candle.open) * 100 : 0;
@@ -53,12 +47,6 @@ export class TopBar extends Component<TopBarProps> {
           : socketStatus === "connected" ? "已连接" : socketStatus === "connecting" ? "连接中" : "已断开";
     return (
       <header className="glass topbar">
-        <span className="page-title">{PAGE_TITLES[page]}</span>
-        {/* 币种选择器：数据源为 OKX instruments 查询（任意币种），默认当前 symbol（配置默认 BTC）。 */}
-        <SymbolSelector
-          symbol={state.symbol} instruments={state.instruments} switching={switching} api={api}
-          onSymbolChange={onSymbolChange}
-        />
         {/* 标的行情条：最新价大字 + 涨跌/高/低/量灰标签上数值下（OKX 式横排）；
             只用现有数据（当前 K 线口径），不编造资金费率等无数据字段。 */}
         <div className="ticker">
@@ -91,9 +79,12 @@ export class TopBar extends Component<TopBarProps> {
           <span className={`dot ${connection.startupStatus === "ready" && socketStatus === "connected" ? "on" : "off"}`} />
           {serviceLabel}
         </span>
-        <span className="badge live" title="真实资金交易">
-          实盘 · 真实资金
-        </span>
+        {/* 币种选择器（原实盘标识位置，实盘标识左下角已有故 navbar 不再展示）：
+            数据源为 OKX instruments 查询（任意币种），默认当前 symbol（配置默认 BTC）。 */}
+        <SymbolSelector
+          symbol={state.symbol} instruments={state.instruments} switching={switching} api={api}
+          onSymbolChange={onSymbolChange}
+        />
         <span className="muted small topbar-updated">
           更新 {FormatService.time(state.updatedAt)}
         </span>

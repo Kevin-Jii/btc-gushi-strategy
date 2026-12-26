@@ -39,7 +39,7 @@ export class AdminLayout extends Component<AdminLayoutProps> {
       <div className={`admin-shell${overlayActive ? " overlay-active" : ""}`} data-theme={theme}>
         {/* navbar 通栏在最上层，横贯整个窗口宽度 */}
         <TopBar
-          page={page} state={state} socketStatus={socketStatus} theme={theme} switching={switching} api={api}
+          state={state} socketStatus={socketStatus} theme={theme} switching={switching} api={api}
           onSymbolChange={onSymbolChange} onThemeToggle={onThemeToggle}
         />
         <div className="shell-body">

@@ -142,8 +142,9 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
       width: container.clientWidth,
       height: container.clientHeight || 600,
       layout: {
+        // 透明底让图表卡的强玻璃透出；轴文字跟新令牌保对比度
         background: { type: ColorType.Solid, color: "rgba(0,0,0,0)" },
-        textColor: dark ? "#a6a6a6" : "#5c6270",
+        textColor: dark ? "#c3cbd9" : "#4d5566",
         fontFamily: "-apple-system, 'SF Pro Text', 'PingFang SC', sans-serif",
         fontSize: 12,
         panes: { separatorColor: dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.08)", separatorHoverColor: dark ? "rgba(255,255,255,0.18)" : "rgba(0,0,0,0.16)" },
@@ -215,7 +216,7 @@ export class MarketChart extends Component<MarketChartProps, MarketChartState> {
     if (prevProps.theme !== this.props.theme && this.chart) {
       const dark = this.props.theme === "dark";
       this.chart.applyOptions({
-        layout: { background: { type: ColorType.Solid, color: "rgba(0,0,0,0)" }, textColor: dark ? "#a6a6a6" : "#5c6270" },
+        layout: { background: { type: ColorType.Solid, color: "rgba(0,0,0,0)" }, textColor: dark ? "#c3cbd9" : "#4d5566" },
         grid: {
           vertLines: { color: dark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.045)" },
           horzLines: { color: dark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.045)" },
