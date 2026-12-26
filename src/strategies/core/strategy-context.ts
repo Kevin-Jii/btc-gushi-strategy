@@ -61,13 +61,12 @@ export class StrategyContextBuilder {
       return null;
     }
 
+    const currentCandle = candles[index];
+    if (!currentCandle) return null;
     const candleContext = this.buildCandleContext(candles, index);
     const indicatorContext = this.buildIndicatorContext(indicators, index);
     const positionContext = this.buildPositionContext(position);
-    const currentCandle = candles[index];
     const configContext = this.buildConfigContext(config);
-
-    if (!currentCandle) return null;
 
     const marketContext = this.buildMarketContext(currentCandle);
 
@@ -99,13 +98,12 @@ export class StrategyContextBuilder {
       return null;
     }
 
+    const currentCandle = candles[index];
+    if (!currentCandle) return null;
     const candleContext = this.buildCandleContext(candles, index);
     const indicatorContext = this.buildIndicatorContextFromEngine(indicatorResults, index);
     const positionContext = this.buildPositionContext(position);
-    const currentCandle = candles[index];
     const configContext = this.buildConfigContext(config);
-
-    if (!currentCandle) return null;
 
     const marketContext = this.buildMarketContext(currentCandle);
 
@@ -123,14 +121,19 @@ export class StrategyContextBuilder {
    */
   private buildCandleContext(candles: Candle[], index: number): CandleContext {
     // 只暴露截至当前 K 线的数据，框架层面杜绝未来函数。
-    const history: CandleData[] = candles.slice(0, index + 1).map((c) => ({
-      timestamp: c.timestamp,
-      open: c.open,
-      high: c.high,
-      low: c.low,
-      close: c.close,
-      volume: c.volume,
-    }));
+    // 预分配数组逐根填充，不再 slice+map 两次遍历；字段与截断口径不变。
+    const history: CandleData[] = new Array(index + 1);
+    for (let i = 0; i <= index; i += 1) {
+      const c = candles[i]!;
+      history[i] = {
+        timestamp: c.timestamp,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume,
+      };
+    }
 
     return {
       current: history[index]!,
@@ -144,16 +147,20 @@ export class StrategyContextBuilder {
    * 构建指标上下文
    */
   private buildIndicatorContext(indicators: IndicatorData[], index: number): IndicatorContext {
-    const history: IndicatorValues[] = indicators.slice(0, index + 1).map((ind) => ({
-      ma20: ind.ma20,
-      ma60: ind.ma60,
-      ma120: ind.ma120,
-      volumeMa20: ind.volumeMa20,
-      support: ind.support,
-      resistance: ind.resistance,
-      bias60: ind.bias60,
-      volumeConfirm: ind.volumeConfirm,
-    }));
+    const history: IndicatorValues[] = new Array(index + 1);
+    for (let i = 0; i <= index; i += 1) {
+      const ind = indicators[i]!;
+      history[i] = {
+        ma20: ind.ma20,
+        ma60: ind.ma60,
+        ma120: ind.ma120,
+        volumeMa20: ind.volumeMa20,
+        support: ind.support,
+        resistance: ind.resistance,
+        bias60: ind.bias60,
+        volumeConfirm: ind.volumeConfirm,
+      };
+    }
 
     return {
       current: history[index]!,
@@ -168,37 +175,33 @@ export class StrategyContextBuilder {
     results: Map<string, IndicatorResult>,
     index: number,
   ): IndicatorContext {
-    const history: IndicatorValues[] = [];
-    const length = results.size > 0
-      ? Math.min(index + 1, Math.max(...[...results.values()].map((r) => r.values.length)))
-      : 0;
+    // 七个指标结果先各取一次引用，循环内直接读值：不再每行建闭包、
+    // 反复 Map 查找，也不用展开求最大长度（结果多时展开会爆栈）。
+    const ma20Result = results.get("MA_20");
+    const ma60Result = results.get("MA_60");
+    const ma120Result = results.get("MA_120");
+    const bias60Result = results.get("BIAS_60");
+    const volumeMa20Result = results.get("VolumeMA_20");
+    const supportResult = results.get("Support");
+    const resistanceResult = results.get("Resistance");
+    let maxLength = 0;
+    for (const result of results.values()) {
+      if (result.values.length > maxLength) maxLength = result.values.length;
+    }
+    const length = results.size > 0 ? Math.min(index + 1, maxLength) : 0;
 
+    const history: IndicatorValues[] = new Array(length);
     for (let i = 0; i < length; i++) {
-      const getValue = (name: string): number | null => {
-        const result = results.get(name);
-        if (!result) return null;
-        const value = result.values[i];
-        return value?.main ?? null;
-      };
-
-      const ma20 = getValue("MA_20");
-      const ma60 = getValue("MA_60");
-      const ma120 = getValue("MA_120");
-      const bias60 = getValue("BIAS_60");
-      const volumeMa20 = getValue("VolumeMA_20");
-      const support = getValue("Support");
-      const resistance = getValue("Resistance");
-
-      history.push({
-        ma20: ma20 ?? NaN,
-        ma60: ma60 ?? NaN,
-        ma120: ma120 ?? NaN,
-        volumeMa20: volumeMa20 ?? NaN,
-        support: support ?? NaN,
-        resistance: resistance ?? NaN,
-        bias60: bias60 ?? NaN,
+      history[i] = {
+        ma20: ma20Result?.values[i]?.main ?? NaN,
+        ma60: ma60Result?.values[i]?.main ?? NaN,
+        ma120: ma120Result?.values[i]?.main ?? NaN,
+        volumeMa20: volumeMa20Result?.values[i]?.main ?? NaN,
+        support: supportResult?.values[i]?.main ?? NaN,
+        resistance: resistanceResult?.values[i]?.main ?? NaN,
+        bias60: bias60Result?.values[i]?.main ?? NaN,
         volumeConfirm: false, // 需要额外的成交量确认逻辑
-      });
+      };
     }
 
     return {

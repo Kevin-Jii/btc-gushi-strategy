@@ -11,14 +11,15 @@
 :root {
   /* 浅色令牌：透亮玻璃。背景低饱和蓝/青/暖灰渐变，面板半透明透出底色 */
   --bg: #e9eef4;
+  /* 再透一档（用户点选）：渐变色晕略加强、面板透明度下调，blur 同步加大保磨砂 */
   --bg-grad:
-    radial-gradient(1100px 620px at 12% -10%, rgba(147, 197, 253, 0.42), transparent 62%),
-    radial-gradient(900px 560px at 96% 4%, rgba(153, 246, 228, 0.34), transparent 60%),
-    radial-gradient(820px 620px at 72% 108%, rgba(254, 215, 170, 0.30), transparent 62%),
+    radial-gradient(1100px 620px at 12% -10%, rgba(147, 197, 253, 0.52), transparent 62%),
+    radial-gradient(900px 560px at 96% 4%, rgba(153, 246, 228, 0.44), transparent 60%),
+    radial-gradient(820px 620px at 72% 108%, rgba(254, 215, 170, 0.40), transparent 62%),
     linear-gradient(145deg, #eef3f9 0%, #e8eef5 46%, #f3efe9 100%);
-  --panel: rgba(255, 255, 255, 0.58);
-  --panel-strong: rgba(255, 255, 255, 0.84); /* 图表卡/弹窗：更实一档保清晰 */
-  --panel-2: rgba(255, 255, 255, 0.42);
+  --panel: rgba(255, 255, 255, 0.44);
+  --panel-strong: rgba(255, 255, 255, 0.72); /* 图表卡/弹窗：仍更实一档，K 线红绿与轴字不被冲淡 */
+  --panel-2: rgba(255, 255, 255, 0.30);
   --border: rgba(100, 120, 150, 0.20);
   --text: #16181d; --text-2: #4d5566; --text-3: #79828f;
   --up: #049e6a; --down: #e02b4a; --warn: #d97706; /* 浅色底加深涨跌色，白底上不发灰 */
@@ -28,10 +29,10 @@
   --scrollbar: rgba(0, 0, 0, 0.22);
   --focus-ring: rgba(47, 111, 237, 0.28);
   /* 玻璃层级：chrome 最透、面板居中、强面板最实；blur 20-28px */
-  --chrome: rgba(255, 255, 255, 0.50);
-  --chrome-blur: blur(28px) saturate(170%);
-  --panel-blur: blur(22px) saturate(160%);
-  --panel-strong-blur: blur(18px) saturate(150%);
+  --chrome: rgba(255, 255, 255, 0.36);
+  --chrome-blur: blur(32px) saturate(180%);
+  --panel-blur: blur(26px) saturate(170%);
+  --panel-strong-blur: blur(22px) saturate(160%);
   --navbar-h: 50px;
   /* 兼容旧变量名（组件内联样式可能引用），统一映射到新令牌 */
   --bg-1: var(--bg); --bg-2: var(--bg); --bg-3: var(--bg);
@@ -48,14 +49,15 @@
 [data-theme="dark"] {
   /* 深色令牌：深灰蓝玻璃。背景低饱和海军蓝/青/灰紫渐变，文字对比度不回退 */
   --bg: #0d1220;
+  /* 再透一档：深色同步下调，文字色不回退保对比度 */
   --bg-grad:
-    radial-gradient(1100px 620px at 10% -10%, rgba(56, 89, 160, 0.40), transparent 62%),
-    radial-gradient(900px 560px at 98% 2%, rgba(20, 110, 110, 0.30), transparent 60%),
-    radial-gradient(840px 640px at 74% 110%, rgba(96, 74, 140, 0.26), transparent 62%),
+    radial-gradient(1100px 620px at 10% -10%, rgba(56, 89, 160, 0.50), transparent 62%),
+    radial-gradient(900px 560px at 98% 2%, rgba(20, 110, 110, 0.40), transparent 60%),
+    radial-gradient(840px 640px at 74% 110%, rgba(96, 74, 140, 0.34), transparent 62%),
     linear-gradient(150deg, #101827 0%, #0c1220 52%, #11131f 100%);
-  --panel: rgba(30, 38, 56, 0.56);
-  --panel-strong: rgba(24, 31, 47, 0.82);
-  --panel-2: rgba(255, 255, 255, 0.07);
+  --panel: rgba(30, 38, 56, 0.42);
+  --panel-strong: rgba(24, 31, 47, 0.70);
+  --panel-2: rgba(255, 255, 255, 0.05);
   --border: rgba(255, 255, 255, 0.13);
   --text: #f5f7fb; --text-2: #c3cbd9; --text-3: #98a2b5;
   --up: #34c98e; --down: #ff5468; --warn: #f0a020; /* 深色底提亮涨跌色 */
@@ -64,7 +66,7 @@
   --divider: rgba(255, 255, 255, 0.08);
   --scrollbar: rgba(255, 255, 255, 0.22);
   --focus-ring: rgba(91, 157, 255, 0.38);
-  --chrome: rgba(17, 24, 40, 0.54);
+  --chrome: rgba(17, 24, 40, 0.40);
   --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.10);
   --glass-shadow: 0 10px 32px rgba(0, 0, 0, 0.28);
   color-scheme: dark;

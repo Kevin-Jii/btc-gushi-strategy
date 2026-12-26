@@ -242,26 +242,26 @@ export class GushiStrategy extends BaseStrategy {
    * 生成交易信号
    */
   private generateSignal(ctx: GushiContext, hasPosition = false): { action: "BUY" | "SELL" | "HOLD"; strength: number; reason: string; rule: string | undefined } {
-    const buyRules: Array<[boolean, string, number, string]> = [
-      [checkG1(ctx, this.config), "G1", 0.9, "G1: 价格重新站上趋平或上行的 MA60"],
-      [checkG2(ctx, this.config), "G2", 0.85, "G2: 回踩 MA60 后恢复上行"],
-      [checkG3(ctx, this.config), "G3", 0.75, "G3: 价格以缓冲幅度重新站上 MA60"],
-      [checkG4(ctx, this.config), "G4", 0.7, "G4: 超卖反弹且长期趋势有效"],
-    ];
-    const sellRules: Array<[boolean, string, number, string]> = [
-      [checkG5(ctx, this.config), "G5", 0.85, "G5: 过度上涨后开始回撤"],
-      [checkG6(ctx, this.config), "G6", 0.9, "G6: MA60 由升转降"],
-      [checkG7(ctx, this.config), "G7", 0.75, "G7: 重新站上 MA60 失败后转弱"],
-      [checkG8(ctx, this.config), "G8", 0.85, "G8: 价格跌破正在下降的 MA60"],
-    ];
-    const buy = buyRules.find(([matched]) => matched);
-    const sell = sellRules.find(([matched]) => matched);
+    // 与主路径同口径短路求值：每侧取第一条命中的规则，命中即停，
+    // 不再八条全算并建元组数组。优先级/强度/文案与原版完全一致。
+    const buy: [string, number, string] | null =
+      checkG1(ctx, this.config) ? ["G1", 0.9, "G1: 价格重新站上趋平或上行的 MA60"]
+      : checkG2(ctx, this.config) ? ["G2", 0.85, "G2: 回踩 MA60 后恢复上行"]
+      : checkG3(ctx, this.config) ? ["G3", 0.75, "G3: 价格以缓冲幅度重新站上 MA60"]
+      : checkG4(ctx, this.config) ? ["G4", 0.7, "G4: 超卖反弹且长期趋势有效"]
+      : null;
+    const sell: [string, number, string] | null =
+      checkG5(ctx, this.config) ? ["G5", 0.85, "G5: 过度上涨后开始回撤"]
+      : checkG6(ctx, this.config) ? ["G6", 0.9, "G6: MA60 由升转降"]
+      : checkG7(ctx, this.config) ? ["G7", 0.75, "G7: 重新站上 MA60 失败后转弱"]
+      : checkG8(ctx, this.config) ? ["G8", 0.85, "G8: 价格跌破正在下降的 MA60"]
+      : null;
     // 买卖同现时与回测一致：有持仓先卖，无持仓才考虑买。
     if (sell && (hasPosition || !buy)) {
-      return { action: "SELL", strength: sell[2], reason: sell[3], rule: sell[1] };
+      return { action: "SELL", strength: sell[1], reason: sell[2], rule: sell[0] };
     }
     if (buy) {
-      return { action: "BUY", strength: buy[2], reason: buy[3], rule: buy[1] };
+      return { action: "BUY", strength: buy[1], reason: buy[2], rule: buy[0] };
     }
     return { action: "HOLD", strength: 0, reason: "无葛氏信号", rule: undefined };
   }

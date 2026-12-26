@@ -2,9 +2,9 @@
  * MACD+KDJ 动量规则：方向、回调时点、EMA 与量能四重确认及评分。
  *  * 主要 class：MacdKdjRules。只基于已收盘 K 线。
  */
-import { calculateAtr } from "../../indicators/atr.js";
-import { calculateEma, calculateMacd } from "../../indicators/macd.js";
-import { calculateKdj } from "../../indicators/kdj.js";
+import { calculateAtrLast } from "../../indicators/atr.js";
+import { calculateEmaLast, calculateMacdLastTwo } from "../../indicators/macd.js";
+import { calculateKdjLastTwo } from "../../indicators/kdj.js";
 import type { Candle } from "../../data/types.js";
 import type { MacdKdjStrategyConfig } from "./macd-kdj-config.js";
 import type { MacdKdjSnapshot } from "./macd-kdj-types.js";
@@ -16,16 +16,25 @@ export class MacdKdjRules {
 public static evaluateMacdKdj(candles: Candle[], config: MacdKdjStrategyConfig): MacdKdjSnapshot | null {
   const index = candles.length - 1;
   if (index < Math.max(config.macdSlow + config.macdSignal, config.kdjPeriod, config.emaPeriod, config.volumePeriod, config.atrPeriod)) return null;
+  // 快照只需要最后两根指标值：走尾部递推版，不再为全部历史 K 线建
+  // MACD/KDJ/EMA/ATR 四条全长数组；种子与运算顺序不变，结果逐位一致。
   const closes = candles.map((candle) => candle.close);
-  const macd = calculateMacd(closes, config.macdFast, config.macdSlow, config.macdSignal);
-  const kdj = calculateKdj(candles, config.kdjPeriod);
-  const ema = calculateEma(closes, config.emaPeriod);
-  const atr = calculateAtr(candles, config.atrPeriod);
-  const currentMacd = macd[index]; const previousMacd = macd[index - 1]; const currentKdj = kdj[index]; const previousKdj = kdj[index - 1];
-  const ema20 = ema[index]; const atrValue = atr[index];
+  const [previousMacd, currentMacd] = calculateMacdLastTwo(closes, config.macdFast, config.macdSlow, config.macdSignal);
+  const [previousKdj, currentKdj] = calculateKdjLastTwo(candles, config.kdjPeriod);
+  const ema20 = calculateEmaLast(closes, config.emaPeriod);
+  const atrValue = calculateAtrLast(candles, config.atrPeriod);
   if (!currentMacd || !previousMacd || !currentKdj || !previousKdj || ema20 == null || atrValue == null) return null;
   const currentCandle = candles[index]!;
-  const averageVolume = candles.slice(index - config.volumePeriod, index).reduce((sum, candle) => sum + candle.volume, 0) / config.volumePeriod;
+  // 前 volumePeriod 根均量顺序累加（与原 slice+reduce 加法顺序一致），不拷贝数组；
+  // 非法周期回退原表达式，保持边界语义不变。
+  let averageVolume: number;
+  if (Number.isInteger(config.volumePeriod) && config.volumePeriod >= 1) {
+    let volumeSum = 0;
+    for (let i = index - config.volumePeriod; i < index; i += 1) volumeSum += candles[i]!.volume;
+    averageVolume = volumeSum / config.volumePeriod;
+  } else {
+    averageVolume = candles.slice(index - config.volumePeriod, index).reduce((sum, candle) => sum + candle.volume, 0) / config.volumePeriod;
+  }
   const volumeConfirmed = currentCandle.volume > averageVolume * config.volumeMultiplier;
   const macdTrend = currentMacd.dif > currentMacd.dea && currentMacd.dif > 0 && currentMacd.histogram > previousMacd.histogram;
   const kdjTiming = (currentKdj.j < config.jOversold || currentKdj.k < config.kdjOversold) && previousKdj.k <= previousKdj.d && currentKdj.k > currentKdj.d;

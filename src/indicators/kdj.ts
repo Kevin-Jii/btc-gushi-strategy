@@ -12,13 +12,53 @@ public static calculateKdj(candles: Array<{ high: number; low: number; close: nu
   let k = 50; let d = 50;
   return candles.map((candle, index) => {
     if (index < period - 1) return null;
-    const window = candles.slice(index - period + 1, index + 1);
-    const high = Math.max(...window.map((item) => item.high)); const low = Math.min(...window.map((item) => item.low));
+    // 窗口内直接循环取极值，不再 slice+map 拷贝；Math.max/min 逐个调用语义不变。
+    let high = candles[index - period + 1]!.high;
+    let low = candles[index - period + 1]!.low;
+    for (let i = index - period + 2; i <= index; i += 1) {
+      high = Math.max(high, candles[i]!.high);
+      low = Math.min(low, candles[i]!.low);
+    }
     const rsv = high === low ? 50 : ((candle.close - low) / (high - low)) * 100;
     k = (2 * k + rsv) / 3; d = (2 * d + k) / 3;
     return { k, d, j: 3 * k - 2 * d };
   });
 }
+
+/**
+ * 只算最后两根的 KDJ，供策略评估用：K/D 是递推状态，必须从头逐根推进，
+ * 但不必为每根历史 K 线都建对象存数组。递推公式与种子（50/50）与全量版
+ * 完全相同，结果逐位一致；返回 [上一根, 当前根]，预热不足为 null。
+ */
+public static calculateKdjLastTwo(
+  candles: Array<{ high: number; low: number; close: number }>,
+  period = 9,
+): [KdjPoint | null, KdjPoint | null] {
+  // 非法周期回退全量版，保持原有边界语义，不在优化里顺手改口径。
+  if (!Number.isInteger(period) || period < 1) {
+    const all = KdjIndicator.calculateKdj(candles, period);
+    return [all[all.length - 2] ?? null, all[all.length - 1] ?? null];
+  }
+  let k = 50; let d = 50;
+  let previous: KdjPoint | null = null;
+  let current: KdjPoint | null = null;
+  for (let index = 0; index < candles.length; index += 1) {
+    previous = current;
+    if (index < period - 1) { current = null; continue; }
+    let high = candles[index - period + 1]!.high;
+    let low = candles[index - period + 1]!.low;
+    for (let i = index - period + 2; i <= index; i += 1) {
+      high = Math.max(high, candles[i]!.high);
+      low = Math.min(low, candles[i]!.low);
+    }
+    const candle = candles[index]!;
+    const rsv = high === low ? 50 : ((candle.close - low) / (high - low)) * 100;
+    k = (2 * k + rsv) / 3; d = (2 * d + k) / 3;
+    current = { k, d, j: 3 * k - 2 * d };
+  }
+  return [previous, current];
+}
 }
 
 export const calculateKdj = KdjIndicator.calculateKdj;
+export const calculateKdjLastTwo = KdjIndicator.calculateKdjLastTwo;

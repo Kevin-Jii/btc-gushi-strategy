@@ -15,7 +15,10 @@ export class MacdKdjStrategy extends BaseStrategy {
   public getMetadata(): StrategyMetadata { return metadata; }
   public evaluate(context: StrategyContext): StrategySignal {
     // history 已包含当前 K 线（且已截断到 index），不能再拼接 current，否则当前 K 线被算两次。
-    const candles = context.candles.history.slice(0, context.candles.index + 1).map((candle) => ({ ...candle, isClosed: true }));
+    // 评估只读 OHLCV，不必把全部历史 K 线逐根拷贝一遍；history 已截断到
+    // index 时直接用原数组，更长时只切引用不拷贝对象。信号结果不变。
+    const history = context.candles.history;
+    const candles = (history.length === context.candles.index + 1 ? history : history.slice(0, context.candles.index + 1)) as typeof history & Array<{ isClosed?: boolean }>;
     const snapshot = evaluateMacdKdj(candles, this.config);
     if (!snapshot) return createHoldSignal(metadata.id, "指标预热不足，需要 MACD/KDJ/ATR 历史数据");
     if (shouldBuy(snapshot, this.config)) return { signalId: `${metadata.id}-${context.candles.current.timestamp}`, strategyId: metadata.id, strategyVersion: metadata.version, timestamp: context.candles.current.timestamp, action: "BUY", strength: Math.min(snapshot.score / 10, 1), reason: `MACD 动能增强 + KDJ 回调金叉 + EMA20 + 成交量确认（${snapshot.score}/10）`, rule: "MACD_KDJ_BUY", barIndex: context.candles.index, price: context.candles.current.close, metadata: { snapshot } };
