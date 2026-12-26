@@ -17,6 +17,7 @@ interface StrategyInstanceTableProps {
   state: DashboardState;
   api: ApiClient;
   onEdit: (instance: StrategyInstanceView) => void;
+  onBacktest: (instance: StrategyInstanceView) => void;
 }
 
 interface StrategyInstanceTableState {
@@ -73,10 +74,10 @@ export class StrategyInstanceTable extends Component<StrategyInstanceTableProps,
           <div className="table-wrap">
             <table className="strategy-table">
               <colgroup>
-                <col style={{ width: "18%" }} /><col style={{ width: "9%" }} />
+                <col style={{ width: "16%" }} /><col style={{ width: "9%" }} />
                 <col style={{ width: "15%" }} /><col style={{ width: "7%" }} />
                 <col style={{ width: "15%" }} /><col style={{ width: "13%" }} />
-                <col style={{ width: "11%" }} /><col style={{ width: "12%" }} />
+                <col style={{ width: "11%" }} /><col style={{ width: "14%" }} />
               </colgroup>
               <thead>
                 <tr>
@@ -122,6 +123,7 @@ export class StrategyInstanceTable extends Component<StrategyInstanceTableProps,
                         >
                           <span className="strategy-switch-knob" />
                         </button>
+                        <button className="btn strategy-btn" onClick={() => this.props.onBacktest(instance)}>历史回测</button>
                         <button className="btn strategy-btn" onClick={() => this.props.onEdit(instance)}>编辑</button>
                         {!instance.builtin && (
                           <button className="btn strategy-btn danger-text" disabled={this.state.busyId === instance.id} onClick={() => void this.remove(instance)}>删除</button>

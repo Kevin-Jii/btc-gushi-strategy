@@ -9,6 +9,7 @@ import { Component } from "react";
 import type { ReactElement } from "react";
 import type { DashboardState, StrategyInstanceView } from "../../../src/dashboard/dashboard-types.js";
 import { ApiClient } from "../services/ApiClient.js";
+import { StrategyBacktestPanel } from "../components/StrategyBacktestPanel.js";
 import { StrategyInstanceForm } from "../components/StrategyInstanceForm.js";
 import { StrategyInstanceTable } from "../components/StrategyInstanceTable.js";
 import { StrategyList } from "../components/StrategyList.js";
@@ -22,11 +23,13 @@ interface StrategyPageState {
   /** 表单弹窗是否打开；editing 为 null 时是新增。 */
   formOpen: boolean;
   editing: StrategyInstanceView | null;
+  /** 历史回测弹窗对象；null 表示未打开。 */
+  backtesting: StrategyInstanceView | null;
   pausing: boolean;
 }
 
 export class StrategyPage extends Component<StrategyPageProps, StrategyPageState> {
-  public state: StrategyPageState = { formOpen: false, editing: null, pausing: false };
+  public state: StrategyPageState = { formOpen: false, editing: null, backtesting: null, pausing: false };
 
   /** 全部暂停：一键停用所有实例；已有持仓的止损平仓不受影响。 */
   private pauseAll = async (): Promise<void> => {
@@ -74,8 +77,16 @@ export class StrategyPage extends Component<StrategyPageProps, StrategyPageState
           state={state}
           api={api}
           onEdit={(instance) => this.setState({ formOpen: true, editing: instance })}
+          onBacktest={(instance) => this.setState({ backtesting: instance })}
         />
         <StrategyList state={state} />
+        {this.state.backtesting && (
+          <StrategyBacktestPanel
+            api={api}
+            instance={this.state.backtesting}
+            onClose={() => this.setState({ backtesting: null })}
+          />
+        )}
         {this.state.formOpen && (
           <StrategyInstanceForm
             state={state}

@@ -1,0 +1,380 @@
+/**
+ * StrategyBacktestPanel —— 策略历史回测弹窗。
+ * 职责：选数据来源（OKX 历史 K 线拉取 / CSV 文件导入）、填回测参数，
+ * 调后端严格按策略逐根回测，展示汇总、权益曲线、交易与信号明细，
+ * 以及最后一根已收盘 K 线「现在有没有可下单信号」的明确结论。
+ * 口径：回测只模拟、绝不下真实单；信号收盘确认、下一根开盘成交，
+ * 与后端 methodology 明示一致。仓位/杠杆/止损取实例参数，不在本弹窗改。
+ */
+import { Component } from "react";
+import type { ReactElement } from "react";
+import type { StrategyInstanceView } from "../../../src/dashboard/dashboard-types.js";
+import type { ApiClient, StrategyBacktestResult } from "../services/ApiClient.js";
+import { FormatService } from "../services/FormatService.js";
+
+interface StrategyBacktestPanelProps {
+  api: ApiClient;
+  instance: StrategyInstanceView;
+  onClose: () => void;
+}
+
+interface StrategyBacktestPanelState {
+  source: "okx" | "csv";
+  /** OKX 拉取根数（字符串保存输入，提交时转数字）。 */
+  limit: string;
+  startDate: string;
+  endDate: string;
+  csvName: string;
+  csvText: string;
+  initialCapital: string;
+  /** 手续费/滑点以 % 输入，提交时除以 100。 */
+  feePercent: string;
+  slippagePercent: string;
+  running: boolean;
+  error: string | null;
+  result: StrategyBacktestResult | null;
+}
+
+const TYPE_NAMES: Record<StrategyInstanceView["type"], string> = {
+  "gushi-ma": "葛氏",
+  "macd-kdj-momentum": "MACD+KDJ",
+};
+
+/**
+ * 各周期单根时长（毫秒），只用于估算所选时间范围大约能拉到多少根，
+ * 提交前拦住「1w 周期只选 1 天」这类必然不足 130 根的范围。
+ * 1M 按 30 天近似估算即可；大小写敏感：1m 分钟、1M 月。
+ */
+const INTERVAL_MS: Record<string, number> = {
+  "1m": 60_000, "5m": 300_000, "15m": 900_000,
+  "1h": 3_600_000, "1d": 86_400_000, "1w": 604_800_000, "1M": 2_592_000_000,
+};
+
+/** 回测至少需要的已收盘 K 线根数（与后端校验一致，MA120 预热）。 */
+const MIN_CANDLES = 130;
+
+export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps, StrategyBacktestPanelState> {
+  public state: StrategyBacktestPanelState = {
+    source: "okx",
+    limit: "1000",
+    startDate: "",
+    endDate: "",
+    csvName: "",
+    csvText: "",
+    initialCapital: "10000",
+    feePercent: "0.05",
+    slippagePercent: "0.05",
+    running: false,
+    error: null,
+    result: null,
+  };
+
+  /** 读取 CSV 文件文本；列映射与逐行校验在后端，错误原样回显。 */
+  private pickCsv = async (file: File | undefined): Promise<void> => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      this.setState({ csvName: file.name, csvText: text, error: null });
+    } catch {
+      this.setState({ error: "读取 CSV 文件失败，请重新选择" });
+    }
+  };
+
+  /**
+   * 估算所选时间范围大约能拉到的根数；起止都留空返回 null（按根数往前拉）。
+   * 只填结束时间也返回 null：后端从结束时间往前翻页拉满根数，不受范围限制。
+   * 只填起始时间则按「起始到现在」估算。
+   */
+  private estimatedRangeCandles(): number | null {
+    const s = this.state;
+    if (!s.startDate) return null;
+    const start = new Date(s.startDate).getTime();
+    const end = s.endDate ? new Date(s.endDate).getTime() : Date.now();
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+    const duration = INTERVAL_MS[this.props.instance.interval] ?? 86_400_000;
+    return Math.floor((end - start) / duration) + 1;
+  }
+
+  /** 运行回测：参数合法性以后端为准，失败显示后端中文原因。 */
+  private run = async (): Promise<void> => {
+    const s = this.state;
+    if (s.source === "csv" && !s.csvText) {
+      this.setState({ error: "请先选择 CSV 历史数据文件" });
+      return;
+    }
+    if (s.source === "okx") {
+      // 起止默认留空=按根数往前拉；一旦填了范围，先估算根数，
+      // 不足 130 根直接拦下并给具体建议，不再白拉一趟只拿到 0 根。
+      const estimated = this.estimatedRangeCandles();
+      if (estimated !== null && estimated < MIN_CANDLES) {
+        const duration = INTERVAL_MS[this.props.instance.interval] ?? 86_400_000;
+        const end = s.endDate ? new Date(s.endDate).getTime() : Date.now();
+        const suggestedStart = new Date(end - MIN_CANDLES * duration).toLocaleDateString("zh-CN");
+        this.setState({
+          error: `所选时间范围按 ${this.props.instance.interval} 周期大约只有 ${Math.max(estimated, 0)} 根 K 线，至少需要 ${MIN_CANDLES} 根。` +
+            `请清空起止时间（按拉取根数往前拉），或把起始时间提前到 ${suggestedStart} 之前。`,
+        });
+        return;
+      }
+    }
+    this.setState({ running: true, error: null });
+    try {
+      const result = await this.props.api.runStrategyBacktest({
+        instanceId: this.props.instance.id,
+        source: s.source,
+        limit: Number(s.limit),
+        ...(s.startDate ? { startTime: new Date(s.startDate).getTime() } : {}),
+        ...(s.endDate ? { endTime: new Date(s.endDate).getTime() } : {}),
+        ...(s.source === "csv" ? { csv: s.csvText } : {}),
+        initialCapital: Number(s.initialCapital),
+        feeRate: Number(s.feePercent) / 100,
+        slippageRate: Number(s.slippagePercent) / 100,
+      });
+      this.setState({ result });
+    } catch (error) {
+      this.setState({ error: error instanceof Error ? error.message : "回测失败" });
+    } finally {
+      this.setState({ running: false });
+    }
+  };
+
+  /** 权益曲线简单折线：归一化到 viewBox，涨绿跌红按总盈亏着色。 */
+  private equityChart(result: StrategyBacktestResult): ReactElement {
+    const points = result.equity;
+    if (points.length < 2) return <div className="empty">权益数据不足</div>;
+    const values = points.map((point) => point.equity);
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const span = max - min || 1;
+    const path = points.map((point, index) => {
+      const x = (index / (points.length - 1)) * 100;
+      const y = 36 - ((point.equity - min) / span) * 32;
+      return `${index === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`;
+    }).join(" ");
+    return (
+      <svg className="backtest-equity" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="回测权益曲线">
+        <path d={path} fill="none" strokeWidth="0.7" className={result.summary.totalPnl >= 0 ? "backtest-equity-up" : "backtest-equity-down"} />
+      </svg>
+    );
+  }
+
+  private timeText(timestamp: number): string {
+    return new Date(timestamp).toLocaleString("zh-CN", { hour12: false });
+  }
+
+  /**
+   * 信号执行状态文案：形态方向不等于下单。
+   * ignored 一律显示未入场/未平仓；queued 且 executed 才是实际成交；
+   * queued 但未 executed 通常是最后一根信号，等待下一根开盘。
+   */
+  private signalStatus(signal: StrategyBacktestResult["signals"][number]): { text: string; className: string } {
+    if (signal.action === "ignored") {
+      return { text: signal.side === "BUY" ? "未入场" : "未平仓", className: "is-ignored" };
+    }
+    if (signal.action === "queued-entry") {
+      return signal.executed
+        ? { text: "已入场", className: "is-entered" }
+        : { text: "待入场", className: "is-pending" };
+    }
+    return signal.executed
+      ? { text: "已平仓", className: "is-exited" }
+      : { text: "待平仓", className: "is-pending" };
+  }
+
+  public render(): ReactElement {
+    const s = this.state;
+    const instance = this.props.instance;
+    const result = s.result;
+    return (
+      <div className="strategy-modal-backdrop" onClick={this.props.onClose}>
+        <div className="strategy-modal strategy-modal-wide glass" onClick={(event) => event.stopPropagation()}>
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <h2 style={{ margin: 0, fontSize: 15 }}>
+              历史回测 · {instance.name}
+              <span className="small muted">（{TYPE_NAMES[instance.type]} · {instance.symbol} · {instance.interval}）</span>
+            </h2>
+            <button className="btn" onClick={this.props.onClose}>关闭</button>
+          </div>
+
+          <div className="small muted">
+            严格按策略回测：信号与实盘同一函数、只用已收盘 K 线，收盘确认后下一根开盘成交（含手续费与滑点）；
+            仓位 {(instance.positionFraction * 100).toFixed(0)}% · 杠杆 {instance.leverage}x · 止损 {(instance.stopLossPct * 100).toFixed(1)}% / 移动 {(instance.trailingStopPct * 100).toFixed(1)}% 取实例参数。
+            回测只模拟，不会下真实单。
+          </div>
+
+          <div className="segmented" role="tablist" aria-label="数据来源">
+            <button type="button" className={s.source === "okx" ? "active" : ""} onClick={() => this.setState({ source: "okx" })}>
+              OKX 历史 K 线
+            </button>
+            <button type="button" className={s.source === "csv" ? "active" : ""} onClick={() => this.setState({ source: "csv" })}>
+              导入 CSV
+            </button>
+          </div>
+
+          <div className="strategy-form-grid backtest-form-grid">
+            {s.source === "okx" ? (
+              <>
+                <div className="field">
+                  <label>拉取根数（已收盘，最多 5000）</label>
+                  <select className="input" value={s.limit} onChange={(e) => this.setState({ limit: e.target.value })}>
+                    {["300", "500", "1000", "2000", "5000"].map((item) => (
+                      <option key={item} value={item}>{item} 根</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>起始时间（可选，留空按根数往前拉）</label>
+                  <input className="input" type="datetime-local" autoComplete="off" value={s.startDate} onChange={(e) => this.setState({ startDate: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>结束时间（可选，留空到最新）</label>
+                  <input className="input" type="datetime-local" autoComplete="off" value={s.endDate} onChange={(e) => this.setState({ endDate: e.target.value })} />
+                  {(s.startDate || s.endDate) && (
+                    <button type="button" className="btn" onClick={() => this.setState({ startDate: "", endDate: "", error: null })}>
+                      清空时间（按根数拉取）
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="field">
+                <label>CSV 文件（timestamp/time, open, high, low, close, volume）</label>
+                <input
+                  className="input"
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={(e) => void this.pickCsv(e.target.files?.[0])}
+                />
+                {s.csvName && <span className="small muted">已选择 {s.csvName}</span>}
+              </div>
+            )}
+            <div className="field">
+              <label>初始资金 USDT</label>
+              <input className="input" inputMode="decimal" value={s.initialCapital} onChange={(e) => this.setState({ initialCapital: e.target.value })} />
+            </div>
+            <div className="field">
+              <label>手续费 %（单边，按名义价值）</label>
+              <input className="input" inputMode="decimal" value={s.feePercent} onChange={(e) => this.setState({ feePercent: e.target.value })} />
+            </div>
+            <div className="field">
+              <label>滑点 %（单边）</label>
+              <input className="input" inputMode="decimal" value={s.slippagePercent} onChange={(e) => this.setState({ slippagePercent: e.target.value })} />
+            </div>
+          </div>
+
+          {s.error && <div className="strategy-form-error">{s.error}</div>}
+          <div className="row" style={{ justifyContent: "flex-end" }}>
+            <button className="btn primary" disabled={s.running} onClick={() => void this.run()}>
+              {s.running ? "回测中…（拉数据+逐根模拟）" : "开始回测"}
+            </button>
+          </div>
+
+          {result && (
+            <div className="backtest-result">
+              <div className={`backtest-latest${result.latest.canOrder ? " can-order" : ""}`}>
+                <strong>{result.latest.canOrder ? "有可下单信号" : "无可下单信号"}</strong>
+                <span>{result.latest.reason}</span>
+                <span className="small muted">
+                  最后一根 {this.timeText(result.latest.at)} · 收盘 {FormatService.price(result.latest.price)}
+                </span>
+              </div>
+
+              <div className="backtest-summary">
+                <div><span>数据</span><strong>{result.candleCount} 根</strong><small>{this.timeText(result.startTime)} ~ {this.timeText(result.endTime)}</small></div>
+                <div><span>最终权益</span><strong>{FormatService.amount(result.summary.finalEquity)}</strong><small>初始 {FormatService.amount(result.summary.initialCapital)}</small></div>
+                <div><span>总盈亏</span><strong className={result.summary.totalPnl >= 0 ? "up" : "down"}>{FormatService.signed(result.summary.totalPnl)}</strong><small>{result.summary.returnPct.toFixed(2)}%</small></div>
+                <div><span>实际交易 / 胜率</span><strong>{result.summary.totalTrades} 笔 · {result.summary.winRatePct.toFixed(1)}%</strong><small>已平仓盈 {result.summary.winningTrades} / 亏 {result.summary.losingTrades}</small></div>
+                <div><span>最大回撤</span><strong className="down">{result.summary.maxDrawdownPct.toFixed(2)}%</strong><small>盈亏比 {result.summary.profitFactor < 0 ? "∞" : result.summary.profitFactor.toFixed(2)}</small></div>
+                <div><span>形态信号（不等于下单）</span><strong>买形态 {result.summary.buySignals} · 卖形态 {result.summary.sellSignals}</strong><small>排队入场 {result.summary.queuedEntrySignals} · 未入场 {result.summary.ignoredBuySignals}；排队平仓 {result.summary.queuedExitSignals} · 未平仓 {result.summary.ignoredSellSignals}</small></div>
+              </div>
+
+              {result.openPosition && (
+                <div className="small muted">
+                  回测结束仍持有模拟仓位：{this.timeText(result.openPosition.entryTimestamp)} 以 {FormatService.price(result.openPosition.entryPrice)} 入场（{result.openPosition.entryReason}），
+                  浮动盈亏 {FormatService.signed(result.openPosition.unrealizedPnl)}，已按最后收盘价计入权益，未强制平仓。
+                </div>
+              )}
+
+              <div>
+                <div className="small muted">权益曲线</div>
+                {this.equityChart(result)}
+              </div>
+
+              <div>
+                <div className="small muted">交易明细（{result.trades.length} 笔）</div>
+                {result.trades.length === 0
+                  ? <div className="empty">这段历史里策略没有完成任何一笔交易</div>
+                  : (
+                    <div className="table-wrap backtest-table-wrap">
+                      <table className="backtest-table">
+                        <thead>
+                          <tr>
+                            <th className="align-left">入场</th><th className="align-left">出场</th>
+                            <th>入场价</th><th>出场价</th><th>数量</th><th>保证金</th>
+                            <th>净盈亏</th><th>收益率</th><th className="align-left">原因</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {result.trades.map((trade, index) => (
+                            <tr key={`${trade.entryTimestamp}-${index}`}>
+                              <td className="align-left">{this.timeText(trade.entryTimestamp)}</td>
+                              <td className="align-left">{this.timeText(trade.exitTimestamp)}</td>
+                              <td>{FormatService.price(trade.entryPrice)}</td>
+                              <td>{FormatService.price(trade.exitPrice)}</td>
+                              <td>{trade.quantity.toFixed(6)}</td>
+                              <td>{FormatService.amount(trade.margin)}</td>
+                              <td className={trade.netPnl >= 0 ? "up" : "down"}>{FormatService.signed(trade.netPnl)}</td>
+                              <td className={trade.returnPct >= 0 ? "up" : "down"}>{trade.returnPct.toFixed(2)}%</td>
+                              <td className="align-left">{trade.entryReason} → {trade.exitReason}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+              </div>
+
+              <div>
+                <div className="small muted">形态信号明细（最近 {Math.min(result.signals.length, 100)} 条，共 {result.signals.length} 条；未入场/未平仓表示没有下单）</div>
+                {result.signals.length === 0
+                  ? <div className="empty">这段历史里没有出现买卖信号</div>
+                  : (
+                    <div className="table-wrap backtest-table-wrap">
+                      <table className="backtest-table">
+                        <thead>
+                          <tr><th className="align-left">时间</th><th className="align-left">形态方向</th><th className="align-left">形态信号</th><th className="align-left">执行状态</th><th>收盘价</th><th className="align-left">原因</th></tr>
+                        </thead>
+                        <tbody>
+                          {result.signals.slice(-100).map((signal, index) => {
+                            const status = this.signalStatus(signal);
+                            const ignored = signal.action === "ignored";
+                            return (
+                              <tr key={`${signal.timestamp}-${index}`} className={ignored ? "backtest-signal-ignored" : undefined}>
+                                <td className="align-left">{this.timeText(signal.timestamp)}</td>
+                                <td className={`align-left ${ignored ? "backtest-signal-muted" : signal.side === "BUY" ? "up" : "down"}`}>
+                                  {signal.side === "BUY" ? "买入形态" : "卖出形态"}
+                                </td>
+                                <td className="align-left">{signal.signal}</td>
+                                <td className="align-left"><span className={`backtest-signal-status ${status.className}`}>{status.text}</span></td>
+                                <td>{FormatService.price(signal.price)}</td>
+                                <td className="align-left wrap-cell">{signal.reason}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+              </div>
+
+              <div className="small muted backtest-notes">
+                {result.methodology.map((line) => <div key={line}>· {line}</div>)}
+                {result.warnings.map((line) => <div key={line} className="backtest-warning">· {line}</div>)}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+}

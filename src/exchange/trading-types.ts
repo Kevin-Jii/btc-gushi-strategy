@@ -107,6 +107,9 @@ export interface TradingClient {
   /** 加载历史 K 线 */
   loadCandles(symbol: string, interval: string, limit?: number): Promise<import("../data/types.js").Candle[]>;
 
+  /** 分页拉取历史已收盘 K 线（回测用）；不支持的客户端可不实现。 */
+  loadHistoryCandles?(symbol: string, interval: string, options?: { limit?: number; startTime?: number; endTime?: number }): Promise<import("../data/types.js").Candle[]>;
+
   /** 订阅 K 线数据流 */
   subscribeKlines(symbol: string, interval: string, callback: (candle: import("../data/types.js").Candle) => void | Promise<void>, onConnectionChange?: (connected: boolean) => void): Promise<() => Promise<void>>;
 

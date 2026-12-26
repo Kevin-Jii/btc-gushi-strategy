@@ -11,7 +11,7 @@
     "dev": "node scripts/dev.mjs",
     "backtest": "tsx src/index.ts",
     "okx-live": "tsx src/index.ts okx-live",
-    "test": "tsc --noEmit && tsx src/ai/langchain-advisor.test.ts && tsx src/strategies/strategy.test.ts"
+    "test": "tsc --noEmit && tsx src/ai/langchain-advisor.test.ts && tsx src/strategies/strategy.test.ts && tsx src/backtest/history-backtest.test.ts"
   },
   "keywords": [],
   "author": "",

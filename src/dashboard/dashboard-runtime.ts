@@ -7,6 +7,7 @@ import { WebSocket } from "ws";
 import { createStrategyConfig } from "../config/strategy.config.js";
 import { loadCandlesFromCsvContent } from "../data/market-data.js";
 import { runBacktest } from "../backtest/backtest-engine.js";
+import { CsvCandleParser, HistoryBacktestEngine } from "../backtest/history-backtest.js";
 import type { AccountBalance } from "../exchange/trading-types.js";
 import { LiveTrader } from "../live/live-trader.js";
 import type { LiveTraderAction, LiveTraderStatus } from "../live/live-trader.js";
@@ -19,6 +20,7 @@ import type { PersistedAiReviewRecord, PersistedOrder, StrategyPerformance } fro
 import { DashboardHttp } from "./dashboard-http.js";
 import { StrategyInstanceModel, type StrategyInstance, type StrategyType } from "../strategies/strategy-instance.js";
 import { StrategyInstanceStore } from "../persistence/strategy-instance-store.js";
+import { ChartInterval } from "../exchange/interval.js";
 import { GlobalTradingSettingsModel, type GlobalTradingSettings } from "../control/global-trading-settings.js";
 import { GlobalSettingsStore } from "../persistence/global-settings-store.js";
 
@@ -698,6 +700,79 @@ export class DashboardRuntime {
       ...(parsed.positionFraction !== undefined ? { positionFraction: Number(parsed.positionFraction) } : {}),
     });
     return { performance: result.performance, signals: result.signals, trades: result.trades.slice(-100), equity: result.equity };
+  }
+
+
+  /**
+   * 策略实例历史回测：按实例标的/周期拉 OKX 历史已收盘 K 线，或解析用户
+   * 导入的 CSV，严格按策略逐根模拟。只模拟不下单，不受全局开关/AI 审核
+   * 约束（口径在结果 methodology 明示）；实例参数取当前保存值。
+   */
+  public async historyBacktest(body: string): Promise<unknown> {
+    const parsed = JSON.parse(body) as {
+      instanceId?: unknown; source?: unknown; csv?: unknown;
+      limit?: unknown; startTime?: unknown; endTime?: unknown;
+      initialCapital?: unknown; feeRate?: unknown; slippageRate?: unknown;
+    };
+    const instance = this.strategyInstances.find((item) => item.id === parsed.instanceId);
+    if (!instance) throw new Error("策略实例不存在，请刷新策略列表后重试");
+    const source = parsed.source === "csv" ? "csv" : parsed.source === "okx" ? "okx" : null;
+    if (!source) throw new Error("数据来源无效，请选择 OKX 历史 K 线或 CSV 导入");
+    let candles: import("../data/types.js").Candle[];
+    let warnings: string[] = [];
+    if (source === "csv") {
+      if (typeof parsed.csv !== "string" || parsed.csv.trim().length === 0) {
+        throw new Error("请先选择 CSV 历史数据文件");
+      }
+      const parsedCsv = CsvCandleParser.parse(parsed.csv);
+      candles = parsedCsv.candles;
+      warnings = parsedCsv.warnings;
+    } else {
+      if (!this.runtime.client.loadHistoryCandles) throw new Error("当前交易客户端不支持历史 K 线拉取");
+      const limit = parsed.limit === undefined ? 1000 : Number(parsed.limit);
+      if (!Number.isFinite(limit) || limit < 130 || limit > 5000) {
+        throw new Error("拉取根数必须在 130 到 5000 之间");
+      }
+      const startTime = parsed.startTime === undefined ? undefined : Number(parsed.startTime);
+      const endTime = parsed.endTime === undefined ? undefined : Number(parsed.endTime);
+      if (startTime !== undefined && !Number.isFinite(startTime)) throw new Error("起始时间无效");
+      if (endTime !== undefined && !Number.isFinite(endTime)) throw new Error("结束时间无效");
+      if (startTime !== undefined && endTime !== undefined && startTime >= endTime) {
+        throw new Error("起始时间必须早于结束时间");
+      }
+      // 起止留空=按根数往前拉（默认口径）；填了起始时间先按周期估算根数，
+      // 范围太小（如 1w 只选 1 天）必然不足 130 根，拉取前就拦下并给具体建议。
+      // 只填结束时间不拦：拉取从结束时间往前翻页，能拉满根数。
+      const durationMs = ChartInterval.milliseconds(instance.interval);
+      const suggestedStartText = new Date((endTime ?? Date.now()) - 130 * durationMs).toLocaleDateString("zh-CN");
+      if (startTime !== undefined) {
+        const estimated = Math.floor(((endTime ?? Date.now()) - startTime) / durationMs) + 1;
+        if (estimated < 130) {
+          throw new Error(
+            `所选时间范围按 ${instance.interval} 周期大约只有 ${Math.max(estimated, 0)} 根 K 线，至少需要 130 根。` +
+            `请清空起止时间（按拉取根数往前拉），或把起始时间提前到 ${suggestedStartText} 之前`,
+          );
+        }
+      }
+      candles = await this.runtime.client.loadHistoryCandles(instance.symbol, instance.interval, {
+        limit: Math.floor(limit),
+        ...(startTime !== undefined ? { startTime } : {}),
+        ...(endTime !== undefined ? { endTime } : {}),
+      });
+      if (candles.length < 130) {
+        throw new Error(
+          `OKX 只拉到 ${candles.length} 根已收盘 K 线（${instance.symbol} · ${instance.interval}），至少需要 130 根。` +
+          (startTime !== undefined
+            ? `请清空起止时间（按拉取根数往前拉），或把起始时间提前到 ${suggestedStartText} 之前`
+            : "该标的该周期历史数据可能不足，请换更小周期或确认标的存在"),
+        );
+      }
+    }
+    return HistoryBacktestEngine.run(instance, candles, source, {
+      ...(parsed.initialCapital !== undefined ? { initialCapital: Number(parsed.initialCapital) } : {}),
+      ...(parsed.feeRate !== undefined ? { feeRate: Number(parsed.feeRate) } : {}),
+      ...(parsed.slippageRate !== undefined ? { slippageRate: Number(parsed.slippageRate) } : {}),
+    }, warnings);
   }
 
   public async chatWithAi(body: string): Promise<{ answer: string }> {

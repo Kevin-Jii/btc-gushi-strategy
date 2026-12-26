@@ -207,6 +207,64 @@ private static baseAsset(instId: string, quoteAsset: string): string {
   }
 
   /**
+   * 拉取历史已收盘 K 线（回测用）：走 OKX 公开 history-candles 接口分页，
+   * 复用 publicRequest 的代理与网络重试；每页最多 100 根，用 after 向更早翻页。
+   * 只返回已收盘根（confirm=1 或收盘时间已过），未收盘根绝不进回测，
+   * 避免用未定型数据出信号。limit 上限 5000，防一次拉取过久。
+   * startTime/endTime 为 Unix 毫秒（含），给了范围就按范围过滤并尽量拉满。
+   */
+  public async loadHistoryCandles(
+    symbol: string,
+    interval: string,
+    options: { limit?: number; startTime?: number; endTime?: number } = {},
+  ): Promise<Candle[]> {
+    const bar = ChartInterval.toBar(interval);
+    const duration = OkxClient.intervalMilliseconds(interval);
+    const target = Math.min(Math.max(Math.floor(options.limit ?? 1000), 1), 5000);
+    const byTimestamp = new Map<number, Candle>();
+    // after 游标：返回比该时间更早的记录；从 endTime（或现在）往前翻。
+    let after = options.endTime !== undefined ? options.endTime + duration : Date.now();
+    for (let page = 0; page < 60 && byTimestamp.size < target; page += 1) {
+      const response = await this.publicRequest("/api/v5/market/history-candles", {
+        instId: symbol,
+        bar,
+        after: String(Math.floor(after)),
+        limit: "100",
+      });
+      const rows = Array.isArray(response.data) ? response.data as unknown[][] : [];
+      if (rows.length === 0) break;
+      let oldest = Number.POSITIVE_INFINITY;
+      for (const row of rows) {
+        if (row.length < 6) continue;
+        const timestamp = OkxClient.asNumber(row[0]);
+        if (!Number.isFinite(timestamp) || timestamp <= 0) continue;
+        oldest = Math.min(oldest, timestamp);
+        const closeTime = timestamp + duration - 1;
+        const confirmed = row.length > 8 ? String(row[8]) === "1" : closeTime < Date.now();
+        if (!confirmed || closeTime >= Date.now()) continue;
+        if (options.startTime !== undefined && timestamp < options.startTime) continue;
+        if (options.endTime !== undefined && timestamp > options.endTime) continue;
+        byTimestamp.set(timestamp, {
+          timestamp,
+          closeTime,
+          isClosed: true,
+          open: OkxClient.asNumber(row[1]),
+          high: OkxClient.asNumber(row[2]),
+          low: OkxClient.asNumber(row[3]),
+          close: OkxClient.asNumber(row[4]),
+          volume: OkxClient.asNumber(row[5]),
+        });
+      }
+      if (!Number.isFinite(oldest) || oldest >= after) break;
+      after = oldest;
+      if (options.startTime !== undefined && oldest <= options.startTime) break;
+      if (rows.length < 100) break;
+    }
+    const candles = [...byTimestamp.values()].sort((a, b) => a.timestamp - b.timestamp);
+    return candles.slice(-target);
+  }
+
+  /**
    * 订阅 K 线实时推送：未收盘 K 线（confirm=0）约每秒推送一次，收盘确认
    * confirm=1。注意 candle 频道只在 business 网关提供，订到 public 会被
    * OKX 拒绝（event=error）且永远不推送，图表只能靠 REST 历史静止不动。

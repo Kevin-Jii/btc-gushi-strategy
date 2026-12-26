@@ -545,3 +545,57 @@ tr:last-child td { border-bottom: none; }
   .setting-row { flex-wrap: wrap; }
   .setting-amount { width: 100%; }
 }
+
+/* 策略历史回测弹窗：宽弹窗 + 汇总格 + 权益曲线 + 明细表，沿用玻璃令牌与终端密度 */
+.strategy-modal-wide { width: min(920px, 100%); }
+.backtest-form-grid { grid-template-columns: repeat(3, 1fr); }
+.backtest-result { display: grid; gap: 14px; }
+.backtest-latest {
+  display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--panel-2); font-size: 13px;
+}
+.backtest-latest.can-order { border-color: var(--up); }
+.backtest-latest.can-order strong { color: var(--up); }
+.backtest-summary {
+  display: grid; grid-template-columns: repeat(3, 1fr);
+  border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
+}
+.backtest-summary > div {
+  display: grid; gap: 2px; padding: 10px 12px;
+  border-top: 1px solid var(--divider); border-left: 1px solid var(--divider);
+  font-variant-numeric: tabular-nums;
+}
+.backtest-summary > div:nth-child(-n+3) { border-top: none; }
+.backtest-summary > div:nth-child(3n+1) { border-left: none; }
+.backtest-summary span { color: var(--text-2); font-size: 12px; }
+.backtest-summary strong { font-size: 15px; font-weight: 600; }
+.backtest-summary small { color: var(--text-3); font-size: 12px; }
+.backtest-equity {
+  width: 100%; height: 120px; display: block;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2);
+}
+.backtest-equity-up { stroke: var(--up); }
+.backtest-equity-down { stroke: var(--down); }
+.backtest-table-wrap { max-height: 260px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
+.backtest-table { min-width: 860px; }
+.backtest-table td, .backtest-table th { font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* 形态信号不等于下单：未入场/未平仓整行灰显，执行状态用小徽标区分 */
+.backtest-signal-ignored td { color: var(--text-3); }
+.backtest-signal-muted { color: var(--text-3); }
+.backtest-signal-status {
+  display: inline-flex; padding: 1px 7px; border-radius: 4px;
+  border: 1px solid var(--border); background: var(--panel-2);
+  font-size: 12px; font-weight: 600; white-space: nowrap;
+}
+.backtest-signal-status.is-entered { color: var(--up); border-color: color-mix(in srgb, var(--up) 45%, transparent); }
+.backtest-signal-status.is-exited { color: var(--down); border-color: color-mix(in srgb, var(--down) 45%, transparent); }
+.backtest-signal-status.is-pending { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.backtest-signal-status.is-ignored { color: var(--text-3); font-weight: 500; }
+.backtest-notes { display: grid; gap: 2px; line-height: 1.6; }
+.backtest-warning { color: var(--warn); }
+@media (max-width: 720px) {
+  .backtest-form-grid, .backtest-summary { grid-template-columns: 1fr 1fr; }
+  .backtest-summary > div:nth-child(-n+3) { border-top: 1px solid var(--divider); }
+  .backtest-summary > div:nth-child(-n+2) { border-top: none; }
+}

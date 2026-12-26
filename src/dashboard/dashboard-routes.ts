@@ -49,6 +49,8 @@ export class DashboardRoutes {
     "/api/strategy-instances/delete": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.deleteStrategyInstance(await DashboardHttp.readBody(request))); } },
     "/api/strategy-instances/pause-all": { method: "POST", errorStatus: 400, handler: async (_request, response) => { DashboardHttp.json(response, 200, await runtime.pauseAllStrategyInstances()); } },
     "/api/backtest": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.backtest(await DashboardHttp.readBody(request))); } },
+    // 策略实例历史回测：OKX 历史 K 线分页拉取或 CSV 导入，严格按策略逐根模拟，只模拟不下单。
+    "/api/strategy-instances/backtest": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.historyBacktest(await DashboardHttp.readBody(request))); } },
     "/api/trade-review": { method: "POST", handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.reviewManualTrade(await DashboardHttp.readBody(request))); } },
     "/api/trade": { method: "POST", handler: async (request, response) => { await runtime.manualTrade(await DashboardHttp.readBody(request)); DashboardHttp.json(response, 200, runtime.state()); } },
     "/api/symbol": { method: "POST", errorStatus: 400, handler: async (request, response) => { await runtime.switchSymbol(await DashboardHttp.readBody(request)); DashboardHttp.json(response, 200, runtime.state()); } },

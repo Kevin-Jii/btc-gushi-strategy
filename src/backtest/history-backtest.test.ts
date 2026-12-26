@@ -1,0 +1,132 @@
+/**
+ * 历史回测回归测试：合成行情跑通葛氏/MACD+KDJ 两条路径、CSV 别名解析、
+ * 下一根开盘成交与最后一根结论。独立运行：
+ *   npx tsx src/backtest/history-backtest.test.ts
+ * 已并入 npm test。断言只验口径与不变量，不锁死具体收益数字。
+ */
+import assert from "node:assert/strict";
+import type { Candle } from "../data/types.js";
+import type { StrategyInstance } from "../strategies/strategy-instance.js";
+import { CsvCandleParser, HistoryBacktestEngine } from "./history-backtest.js";
+
+/** 确定性合成行情：趋势段 + 回调段，保证指标预热与信号路径被走过。 */
+function syntheticCandles(count: number, startPrice = 100): Candle[] {
+  const candles: Candle[] = [];
+  let price = startPrice;
+  for (let index = 0; index < count; index += 1) {
+    const drift = index < count * 0.6 ? 0.004 : -0.002;
+    const wave = Math.sin(index / 9) * 0.01;
+    const open = price;
+    const close = open * (1 + drift + wave);
+    const high = Math.max(open, close) * 1.005;
+    const low = Math.min(open, close) * 0.995;
+    candles.push({
+      timestamp: 1_700_000_000_000 + index * 86_400_000,
+      open, high, low, close,
+      volume: 1000 + (index % 17) * 120,
+    });
+    price = close;
+  }
+  return candles;
+}
+
+function instance(type: StrategyInstance["type"]): StrategyInstance {
+  return {
+    id: `test-${type}`,
+    name: "回测测试",
+    type,
+    symbol: "BTC-USDT-SWAP",
+    interval: type === "gushi-ma" ? "1d" : "15m",
+    enabled: false,
+    positionFraction: 0.5,
+    leverage: 3,
+    stopLossPct: 0.08,
+    trailingStopPct: 0.08,
+    builtin: false,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+}
+
+// 1) 葛氏路径：结果结构完整、权益逐根、交易时间单调、结论与 pending 一致。
+{
+  const candles = syntheticCandles(400);
+  const result = HistoryBacktestEngine.run(instance("gushi-ma"), candles, "csv", {
+    initialCapital: 10_000, feeRate: 0.0005, slippageRate: 0.0005,
+  });
+  assert.equal(result.candleCount, 400);
+  assert.equal(result.equity.length, 400);
+  assert.equal(result.summary.initialCapital, 10_000);
+  assert.ok(Number.isFinite(result.summary.finalEquity));
+  for (const trade of result.trades) {
+    assert.ok(trade.exitTimestamp >= trade.entryTimestamp, "出场不得早于入场");
+    assert.ok(trade.entryPrice > 0 && trade.exitPrice >= 0);
+    assert.ok(Number.isFinite(trade.netPnl));
+  }
+  // 入场成交价必须来自信号下一根开盘（含滑点），不得用信号根收盘价冒充。
+  const queued = result.signals.filter((signal) => signal.action === "queued-entry");
+  for (const trade of result.trades) {
+    const signalIndex = candles.findIndex((candle) => candle.timestamp < trade.entryTimestamp
+      && queued.some((signal) => signal.timestamp === candle.timestamp));
+    if (signalIndex >= 0 && candles[signalIndex + 1]) {
+      const expected = (candles[signalIndex + 1] as Candle).open * 1.0005;
+      assert.ok(Math.abs(trade.entryPrice - expected) < 1e-9, "入场价应为下一根开盘加滑点");
+    }
+  }
+  assert.equal(typeof result.latest.canOrder, "boolean");
+  assert.ok(result.latest.reason.length > 0);
+  assert.ok(result.methodology.some((line) => line.includes("下一根开盘")));
+  // 形态信号与实际交易分开计数：被忽略的买入形态绝不能算入场。
+  assert.equal(result.summary.buySignals, result.summary.queuedEntrySignals + result.summary.ignoredBuySignals);
+  assert.equal(result.summary.sellSignals, result.summary.queuedExitSignals + result.summary.ignoredSellSignals);
+  for (const signal of result.signals) {
+    if (signal.action === "ignored") assert.equal(signal.executed, false, "未入场/未平仓信号不得标记已执行");
+    if (signal.reason.includes("趋势过滤未通过")) {
+      assert.equal(signal.side, "BUY");
+      assert.equal(signal.action, "ignored", "趋势过滤未通过只能记录形态，不能排队买入");
+      assert.equal(signal.executed, false);
+    }
+  }
+  const executedEntries = result.signals.filter((signal) => signal.action === "queued-entry" && signal.executed).length;
+  assert.equal(executedEntries, result.trades.length + (result.openPosition ? 1 : 0), "已入场信号数应与实际交易加未平仓一致");
+}
+
+// 2) MACD+KDJ 路径：ATR 止损口径提示存在，不因无信号崩溃。
+{
+  const candles = syntheticCandles(400, 50);
+  const result = HistoryBacktestEngine.run(instance("macd-kdj-momentum"), candles, "okx", {});
+  assert.equal(result.instance.type, "macd-kdj-momentum");
+  assert.ok(result.warnings.some((line) => line.includes("ATR")));
+  assert.ok(Number.isFinite(result.summary.finalEquity));
+}
+
+// 3) 数据不足明确抛错，不出假结果。
+assert.throws(
+  () => HistoryBacktestEngine.run(instance("gushi-ma"), syntheticCandles(50), "csv", {}),
+  /至少需要 130 根/,
+);
+
+// 4) CSV 别名 + 秒级时间戳 + 重复行警告。
+{
+  const rows = ["time,o,h,l,c,vol"];
+  for (let index = 0; index < 140; index += 1) {
+    const base = 100 + index * 0.1;
+    rows.push(`${1_700_000_000 + index * 86_400},${base},${base + 1},${base - 1},${base + 0.5},${1000 + index}`);
+  }
+  rows.push(rows[rows.length - 1] as string);
+  const parsed = CsvCandleParser.parse(rows.join("\n"));
+  assert.equal(parsed.candles.length, 140);
+  assert.equal(parsed.candles[0]?.timestamp, 1_700_000_000_000);
+  assert.ok(parsed.warnings.some((line) => line.includes("重复时间戳")));
+  const result = HistoryBacktestEngine.run(instance("gushi-ma"), parsed.candles, "csv", {}, parsed.warnings);
+  assert.equal(result.candleCount, 140);
+}
+
+// 5) CSV 缺列/坏行明确报错带原因。
+assert.throws(() => CsvCandleParser.parse("timestamp,open,high\n1,2,3"), /缺少必需列/);
+assert.throws(
+  () => CsvCandleParser.parse("timestamp,open,high,low,close,volume\n1700000000,100,90,110,100,10"),
+  /最高\/最低价/,
+);
+
+console.log("history-backtest.test.ts 全部通过");

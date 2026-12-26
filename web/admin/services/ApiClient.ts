@@ -82,6 +82,11 @@ export class ApiClient {
     return this.post("/api/strategy-instances/delete", { id });
   }
 
+  /** 策略实例历史回测：OKX 历史 K 线或 CSV 导入，严格按策略逐根模拟，只模拟不下单。 */
+  public runStrategyBacktest(input: StrategyBacktestInput): Promise<StrategyBacktestResult> {
+    return this.post("/api/strategy-instances/backtest", input);
+  }
+
   /** 全部暂停：停用所有实例，不影响已有持仓止损。 */
   public pauseAllStrategyInstances(): Promise<DashboardState> {
     return this.post("/api/strategy-instances/pause-all", {});
@@ -99,6 +104,38 @@ export class ApiClient {
   public aiChat(message: string): Promise<{ answer?: string }> {
     return this.post("/api/ai-chat", { message });
   }
+}
+
+
+/** 策略历史回测请求：数据来源二选一，仓位/杠杆/止损取实例参数。 */
+export interface StrategyBacktestInput {
+  instanceId: string;
+  source: "okx" | "csv";
+  limit?: number;
+  startTime?: number;
+  endTime?: number;
+  csv?: string;
+  initialCapital?: number;
+  feeRate?: number;
+  slippageRate?: number;
+}
+
+/** 策略历史回测结果，与后端 HistoryBacktestResult 同口径。 */
+export interface StrategyBacktestResult {
+  instance: { id: string; name: string; type: string; symbol: string; interval: string; positionFraction: number; leverage: number; stopLossPct: number; trailingStopPct: number };
+  source: "okx" | "csv";
+  candleCount: number;
+  startTime: number;
+  endTime: number;
+  trades: Array<{ entryTimestamp: number; exitTimestamp: number; entryPrice: number; exitPrice: number; quantity: number; margin: number; notional: number; fees: number; netPnl: number; returnPct: number; entryReason: string; exitReason: string }>;
+  /** side 是形态方向，不等于下单；action/executed 决定已入场、待入场还是未入场。 */
+  signals: Array<{ timestamp: number; side: "BUY" | "SELL"; signal: string; action: "queued-entry" | "queued-exit" | "ignored"; executed: boolean; reason: string; price: number }>;
+  equity: Array<{ timestamp: number; equity: number }>;
+  summary: { initialCapital: number; finalEquity: number; totalPnl: number; returnPct: number; maxDrawdownPct: number; totalTrades: number; winningTrades: number; losingTrades: number; winRatePct: number; profitFactor: number; averageWin: number; averageLoss: number; buySignals: number; sellSignals: number; queuedEntrySignals: number; queuedExitSignals: number; ignoredBuySignals: number; ignoredSellSignals: number };
+  openPosition: { entryTimestamp: number; entryPrice: number; quantity: number; margin: number; unrealizedPnl: number; entryReason: string } | null;
+  latest: { canOrder: boolean; action: string; signal: string | null; reason: string; at: number; price: number };
+  methodology: string[];
+  warnings: string[];
 }
 
 export interface TradePayload {
