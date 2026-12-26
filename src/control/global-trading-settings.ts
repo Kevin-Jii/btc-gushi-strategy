@@ -8,6 +8,8 @@
  *   止损仍按 blockStopLossSell 单独判断，手动交易不受它影响。
  * - 其余方向/仓位/风险开关只约束策略自动下单，不约束手动交易。
  * - 金额上限为 0 表示不限制；单笔上限按保证金计，持仓上限按名义价值计。
+ * - 数学风控（GARCH/Kelly/VaR）默认关闭，只管策略入场定仓/预检，
+ *   不拦止损与手动交易；计算口径在 src/risk/math-risk.ts。
  */
 
 /** 策略方向控制：both=买卖都允许，buyOnly=只买不卖，sellOnly=只卖不买。 */
@@ -32,6 +34,20 @@ export interface GlobalTradingSettings {
   maxPositionNotionalUsdt: number;
   /** 每日最大亏损停机（USDT），0=不限制；当日已实现+未实现亏损达到后停自动交易。 */
   dailyMaxLossUsdt: number;
+  /** GARCH 波动率动态仓位：高波动自动降仓（只降不升），只管策略入场。 */
+  garchEnabled: boolean;
+  /** GARCH 目标年化波动率（%）：预测波动高于它按比例降仓。 */
+  garchTargetVolPct: number;
+  /** GARCH 回看根数（收盘价序列长度）。 */
+  garchLookbackBars: number;
+  /** Kelly 半 Kelly 仓位上限：仓位不超过按历史胜率/赔率算的上限。 */
+  kellyEnabled: boolean;
+  /** VaR/CVaR 事前限额：开仓预检预估 VaR 超限拦截。 */
+  varEnabled: boolean;
+  /** 单笔预估 VaR 限额（占权益 %）。 */
+  varLimitPct: number;
+  /** VaR 历史模拟回看根数。 */
+  varLookbackBars: number;
   /** 最近一次变更时间（Unix 毫秒），页面展示与日志对账用。 */
   updatedAt: number;
 }
@@ -60,8 +76,18 @@ const BOOLEAN_KEYS = [
   "blockNewPositions",
   "blockStrategySellExisting",
   "blockStopLossSell",
+  "garchEnabled",
+  "kellyEnabled",
+  "varEnabled",
 ] as const;
 const AMOUNT_KEYS = ["maxSingleMarginUsdt", "maxPositionNotionalUsdt", "dailyMaxLossUsdt"] as const;
+/** 数学风控数值参数：键名 -> [最小值, 最大值, 单位说明]，校验与日志共用。 */
+const MATH_NUMBER_KEYS = {
+  garchTargetVolPct: [10, 300, "%"],
+  garchLookbackBars: [50, 1000, "根"],
+  varLimitPct: [0.5, 50, "% 权益"],
+  varLookbackBars: [50, 1000, "根"],
+} as const;
 
 /** 字段中文名：变更日志与拦截提示共用，避免各处文案不一致。 */
 export const SETTING_LABELS: Record<keyof Omit<GlobalTradingSettings, "updatedAt">, string> = {
@@ -74,6 +100,13 @@ export const SETTING_LABELS: Record<keyof Omit<GlobalTradingSettings, "updatedAt
   maxSingleMarginUsdt: "单笔最大保证金",
   maxPositionNotionalUsdt: "最大持仓名义价值",
   dailyMaxLossUsdt: "每日最大亏损停机",
+  garchEnabled: "GARCH 波动率动态仓位",
+  garchTargetVolPct: "GARCH 目标年化波动率",
+  garchLookbackBars: "GARCH 回看根数",
+  kellyEnabled: "Kelly 半 Kelly 仓位上限",
+  varEnabled: "VaR/CVaR 事前限额",
+  varLimitPct: "单笔 VaR 限额",
+  varLookbackBars: "VaR 回看根数",
 };
 
 /**
@@ -93,6 +126,15 @@ export class GlobalTradingSettingsModel {
       maxSingleMarginUsdt: 0,
       maxPositionNotionalUsdt: 0,
       dailyMaxLossUsdt: 0,
+      // 数学风控三项默认关闭：升级后行为与现状完全一致，
+      // 是否开启由用户看 ETH 回测验收结果后在设置页手动决定（先关自动观察）。
+      garchEnabled: false,
+      garchTargetVolPct: 60,
+      garchLookbackBars: 250,
+      kellyEnabled: false,
+      varEnabled: false,
+      varLimitPct: 10,
+      varLookbackBars: 250,
       updatedAt: 0,
     };
   }
@@ -111,6 +153,10 @@ export class GlobalTradingSettingsModel {
     for (const key of AMOUNT_KEYS) {
       const amount = Number(row[key]);
       if (Number.isFinite(amount) && amount >= 0) base[key] = amount;
+    }
+    for (const [key, [min, max]] of Object.entries(MATH_NUMBER_KEYS) as Array<[keyof typeof MATH_NUMBER_KEYS, readonly [number, number, string]]>) {
+      const value = Number(row[key]);
+      if (Number.isFinite(value) && value >= min && value <= max) base[key] = value;
     }
     const updatedAt = Number(row.updatedAt);
     if (Number.isFinite(updatedAt) && updatedAt >= 0) base.updatedAt = updatedAt;
@@ -148,6 +194,16 @@ export class GlobalTradingSettingsModel {
       next[key] = amount;
       touched = true;
     }
+    for (const [key, [min, max, unit]] of Object.entries(MATH_NUMBER_KEYS) as Array<[keyof typeof MATH_NUMBER_KEYS, readonly [number, number, string]]>) {
+      if (row[key] === undefined) continue;
+      const value = Number(row[key]);
+      if (!Number.isFinite(value) || value < min || value > max) {
+        throw new Error(`${SETTING_LABELS[key]}必须是 ${min} 到 ${max} ${unit} 之间`);
+      }
+      // 回看根数必须是整数，波动率/限额允许小数。
+      next[key] = key.endsWith("Bars") ? Math.floor(value) : value;
+      touched = true;
+    }
     if (!touched) throw new Error("没有可更新的设置项");
     return next;
   }
@@ -167,6 +223,11 @@ export class GlobalTradingSettingsModel {
       if (before[key] !== after[key]) {
         const fmt = (value: number): string => (value === 0 ? "不限制" : `${value} USDT`);
         changes.push(`${SETTING_LABELS[key]}：${fmt(before[key])} → ${fmt(after[key])}`);
+      }
+    }
+    for (const [key, [, , unit]] of Object.entries(MATH_NUMBER_KEYS) as Array<[keyof typeof MATH_NUMBER_KEYS, readonly [number, number, string]]>) {
+      if (before[key] !== after[key]) {
+        changes.push(`${SETTING_LABELS[key]}：${before[key]} ${unit} → ${after[key]} ${unit}`);
       }
     }
     return changes;

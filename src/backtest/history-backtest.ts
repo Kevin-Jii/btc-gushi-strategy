@@ -11,6 +11,8 @@
  *   名义价值 = 保证金 × 杠杆；葛氏止损走实例固定/移动百分比（RiskExitEvaluator
  *   与实盘同一函数），MACD+KDJ 与实盘一致走 ATR 止损（实例百分比不生效）；
  * - 止损盘中触发、用此前峰值与上一根 ATR，不假设同根先高后低；
+ * - 评价指标（夏普/信息比率/Calmar/水下期/DSR）后端计算；数学风控
+ *   （GARCH 只降不升/Kelly 半 Kelly 上限/VaR 预检）可选启用，与实盘同一函数；
  * - 只模拟、绝不下真实单；不计资金费率与维持保证金，爆仓价用
  *   入场价 × (1 - 1/杠杆) 近似并在结果中标注。
  */
@@ -22,6 +24,10 @@ import { evaluateRiskExit, RiskManager } from "../risk/risk-manager.js";
 import { defaultMacdKdjConfig } from "../strategies/macd-kdj/macd-kdj-config.js";
 import type { StrategyInstance } from "../strategies/strategy-instance.js";
 import { PerformanceCalculator } from "./performance.js";
+import {
+  BacktestMetrics, EntrySizer, KellySizer,
+  type BacktestRiskMetrics, type KellyEstimate, type MathRiskSettings,
+} from "../risk/math-risk.js";
 
 /** 回测可调参数：初始资金与交易成本；仓位/杠杆/止损不在这里，取实例参数。 */
 export interface HistoryBacktestOptions {
@@ -36,6 +42,14 @@ export interface HistoryBacktestOptions {
   feeRate?: number;
   /** 单边滑点率，默认 0.05%。 */
   slippageRate?: number;
+  /** 调参尝试次数（Deflated Sharpe 输入），默认 1；调过几次参数就填几。 */
+  trialCount?: number;
+  /**
+   * 数学风控（GARCH/Kelly/VaR）回测开关与参数：未传全部关闭，
+   * 与加本功能前的回测结果完全一致；开启后定仓/预检与实盘同一函数，
+   * Kelly 用回测内已完成交易滚动计算（只用信号根之前已平仓的样本）。
+   */
+  mathRisk?: Partial<MathRiskSettings>;
 }
 
 /** 一笔已平仓模拟交易。returnPct 为净盈亏 / 保证金。 */
@@ -124,6 +138,16 @@ export interface HistoryBacktestResult {
     /** 被条件拦下、没有下单的形态信号数。 */
     ignoredBuySignals: number;
     ignoredSellSignals: number;
+    /** 风险调整评价指标（夏普/信息比率/Calmar/水下期/DSR），后端计算。 */
+    metrics: BacktestRiskMetrics;
+    /** 按全部已平仓交易估的 Kelly 建议（事后口径，仅展示不影响本次回测）。 */
+    kelly: KellyEstimate;
+    /** 被 VaR 预检拦截的入场信号数（数学风控开启时）。 */
+    varBlockedSignals: number;
+    /** 被 Kelly 上限为 0 拦截的入场信号数。 */
+    kellyBlockedSignals: number;
+    /** 被 GARCH 降仓的入场次数。 */
+    garchScaledEntries: number;
   };
   openPosition: HistoryBacktestOpenPosition | null;
   /** 最后一根已收盘 K 线的结论：现在严格按策略有没有可下单信号。 */
@@ -253,14 +277,36 @@ export class CsvCandleParser {
  */
 export class HistoryBacktestEngine {
   /** 校验并归一化回测参数；非法值抛中文错误，不静默修正。 */
-  private static normalizeOptions(options: HistoryBacktestOptions): Required<HistoryBacktestOptions> {
+  private static normalizeOptions(options: HistoryBacktestOptions): {
+    initialCapital: number; feeRate: number; slippageRate: number;
+    trialCount: number; mathRisk: MathRiskSettings;
+  } {
     const initialCapital = options.initialCapital ?? 10_000;
     const feeRate = options.feeRate ?? 0.0005;
     const slippageRate = options.slippageRate ?? 0.0005;
+    const trialCount = options.trialCount ?? 1;
     if (!Number.isFinite(initialCapital) || initialCapital <= 0) throw new Error("初始资金必须大于 0");
     if (!Number.isFinite(feeRate) || feeRate < 0 || feeRate >= 0.1) throw new Error("手续费率必须在 0 到 10% 之间");
     if (!Number.isFinite(slippageRate) || slippageRate < 0 || slippageRate >= 0.1) throw new Error("滑点率必须在 0 到 10% 之间");
-    return { initialCapital, feeRate, slippageRate };
+    if (!Number.isInteger(trialCount) || trialCount < 1 || trialCount > 100_000) {
+      throw new Error("调参尝试次数必须是 1 到 100000 之间的整数");
+    }
+    // 数学风控默认全关；参数范围与设置页同一口径，非法直接报错不静默修正。
+    const mathRisk: MathRiskSettings = {
+      garchEnabled: options.mathRisk?.garchEnabled ?? false,
+      garchTargetVolPct: options.mathRisk?.garchTargetVolPct ?? 60,
+      garchLookbackBars: options.mathRisk?.garchLookbackBars ?? 250,
+      kellyEnabled: options.mathRisk?.kellyEnabled ?? false,
+      varEnabled: options.mathRisk?.varEnabled ?? false,
+      varLimitPct: options.mathRisk?.varLimitPct ?? 10,
+      varLookbackBars: options.mathRisk?.varLookbackBars ?? 250,
+    };
+    if (!(mathRisk.garchTargetVolPct >= 10 && mathRisk.garchTargetVolPct <= 300)) throw new Error("GARCH 目标年化波动率必须在 10% 到 300% 之间");
+    if (!(mathRisk.varLimitPct >= 0.5 && mathRisk.varLimitPct <= 50)) throw new Error("VaR 限额必须在 0.5% 到 50% 权益之间");
+    for (const bars of [mathRisk.garchLookbackBars, mathRisk.varLookbackBars]) {
+      if (!Number.isInteger(bars) || bars < 50 || bars > 1000) throw new Error("数学风控回看根数必须是 50 到 1000 之间的整数");
+    }
+    return { initialCapital, feeRate, slippageRate, trialCount, mathRisk };
   }
 
   /**
@@ -277,7 +323,7 @@ export class HistoryBacktestEngine {
     if (candles.length < 130) {
       throw new Error(`历史数据只有 ${candles.length} 根，至少需要 130 根 K 线才能完成指标预热（MA120）`);
     }
-    const { initialCapital, feeRate, slippageRate } = HistoryBacktestEngine.normalizeOptions(options);
+    const { initialCapital, feeRate, slippageRate, trialCount, mathRisk } = HistoryBacktestEngine.normalizeOptions(options);
     // 回测周期：默认实例实盘周期，用户可在弹窗改选 4h/1d/1w 等；
     // 策略评估只认喂进来的 K 线粒度，周期差异只体现在数据与结果标注。
     const backtestInterval = options.interval ?? instance.interval;
@@ -292,7 +338,8 @@ export class HistoryBacktestEngine {
 
     let cash = initialCapital;
     let position: SimulatedPosition | null = null;
-    let pendingEntry: string | null = null;
+    /** 排队入场信号 + 信号根算好的定仓比例（数学风控在信号根评估，防未来数据）。 */
+    let pendingEntry: { reason: string; marginFraction: number } | null = null;
     let pendingExit: string | null = null;
     /** 排队信号对象引用：下一根实际成交后回填 executed，展示层据此区分已入场/待入场。 */
     let pendingEntrySignal: HistoryBacktestSignal | null = null;
@@ -304,6 +351,10 @@ export class HistoryBacktestEngine {
     let latestEntrySignal = false;
     let latestTrendFilter: boolean | null = null;
 
+    const allCloses = candles.map((candle) => candle.close);
+    let varBlockedSignals = 0;
+    let kellyBlockedSignals = 0;
+    let garchScaledEntries = 0;
     const trades: HistoryBacktestTrade[] = [];
     const signals: HistoryBacktestSignal[] = [];
     const equity: Array<{ timestamp: number; equity: number }> = [];
@@ -348,7 +399,7 @@ export class HistoryBacktestEngine {
       }
       if (!position && pendingEntry) {
         const entryPrice = candle.open * (1 + slippageRate);
-        const margin = cash * instance.positionFraction;
+        const margin = cash * pendingEntry.marginFraction;
         const notional = margin * instance.leverage;
         if (entryPrice > 0 && margin > 0) {
           const quantity = notional / entryPrice;
@@ -363,7 +414,7 @@ export class HistoryBacktestEngine {
             entryTimestamp: candle.timestamp,
             entryBarIndex: index,
             peakPrice: entryPrice,
-            entryReason: pendingEntry,
+            entryReason: pendingEntry.reason,
           };
           if (pendingEntrySignal) pendingEntrySignal.executed = true;
         } else if (pendingEntrySignal) {
@@ -428,7 +479,12 @@ export class HistoryBacktestEngine {
       }
 
       // 3) 收盘评估：只喂到本根为止的历史，信号排队下一根开盘执行。
-      const evaluation = evaluator.process(instance.type, candle, candles.slice(0, index + 1));
+      // 葛氏增量评估不读历史数组（传原数组引用即可，避免 1h 长数据逐根拷贝）；
+      // MACD+KDJ 需要截至本根的历史，必须切片防未来数据。
+      const evaluation = evaluator.process(
+        instance.type, candle,
+        instance.type === "macd-kdj-momentum" ? candles.slice(0, index + 1) : candles,
+      );
       if (instance.type === "macd-kdj-momentum") {
         previousAtr = evaluator.latestMacdKdj?.atr ?? previousAtr;
       }
@@ -481,13 +537,35 @@ export class HistoryBacktestEngine {
             action: "ignored", executed: false, reason: "已在等待下一根开盘入场，本次买入形态不重复下单", price: candle.close,
           });
         } else {
-          pendingEntry = buy;
-          pendingEntrySignal = {
-            timestamp: candle.timestamp, side: "BUY", signal: buy,
-            action: "queued-entry", executed: false,
-            reason: "买入形态与入场条件全部成立，下一根开盘买入", price: candle.close,
-          };
-          signals.push(pendingEntrySignal);
+          // 数学风控定仓/预检：只用信号根（含）之前的收盘价与已平仓交易，
+          // 与实盘收盘信号立即下单同一口径；拦截/降仓原因写进信号明细。
+          const plan = EntrySizer.plan({
+            settings: mathRisk,
+            instanceFraction: instance.positionFraction,
+            leverage: instance.leverage,
+            interval: backtestInterval,
+            closes: allCloses.slice(Math.max(0, index + 1 - 1000), index + 1),
+            tradeReturns: trades.map((trade) => trade.returnPct / 100),
+          });
+          if (!plan.allowed) {
+            if (plan.blockReason?.startsWith("VaR")) varBlockedSignals += 1;
+            else kellyBlockedSignals += 1;
+            signals.push({
+              timestamp: candle.timestamp, side: "BUY", signal: buy,
+              action: "ignored", executed: false,
+              reason: plan.blockReason ?? "数学风控拦截，未买入", price: candle.close,
+            });
+          } else {
+            if (plan.garchScale < 1) garchScaledEntries += 1;
+            pendingEntry = { reason: buy, marginFraction: plan.marginFraction };
+            pendingEntrySignal = {
+              timestamp: candle.timestamp, side: "BUY", signal: buy,
+              action: "queued-entry", executed: false,
+              reason: ["买入形态与入场条件全部成立，下一根开盘买入", ...plan.notes].join("；"),
+              price: candle.close,
+            };
+            signals.push(pendingEntrySignal);
+          }
         }
       }
 
@@ -534,8 +612,8 @@ export class HistoryBacktestEngine {
     // 最后一根结论：pending 信号就是「现在严格按策略可下单」的依据。
     const latest: HistoryBacktestResult["latest"] = pendingEntry
       ? {
-          canOrder: true, action: "buy-next-open", signal: pendingEntry,
-          reason: `最后一根已收盘 K 线出现入场信号 ${pendingEntry} 且入场条件全部满足，严格按策略可在下一根开盘买入（保证金 = 可用资金 × ${(instance.positionFraction * 100).toFixed(0)}%，杠杆 ${instance.leverage}x）`,
+          canOrder: true, action: "buy-next-open", signal: pendingEntry.reason,
+          reason: `最后一根已收盘 K 线出现入场信号 ${pendingEntry.reason} 且入场条件全部满足，严格按策略可在下一根开盘买入（保证金 = 可用资金 × ${(pendingEntry.marginFraction * 100).toFixed(1)}%，杠杆 ${instance.leverage}x）`,
           at: lastCandle.timestamp, price: lastCandle.close,
         }
       : pendingExit
@@ -610,6 +688,18 @@ export class HistoryBacktestEngine {
         queuedExitSignals: signals.filter((item) => item.action === "queued-exit").length,
         ignoredBuySignals: signals.filter((item) => item.side === "BUY" && item.action === "ignored").length,
         ignoredSellSignals: signals.filter((item) => item.side === "SELL" && item.action === "ignored").length,
+        metrics: BacktestMetrics.calculate({
+          initialCapital,
+          equity: equity.map((point) => point.equity),
+          closes: allCloses,
+          interval: backtestInterval,
+          maxDrawdownPct: performance.maxDrawdownPct,
+          trialCount,
+        }),
+        kelly: KellySizer.estimate(trades.map((trade) => trade.returnPct / 100)),
+        varBlockedSignals,
+        kellyBlockedSignals,
+        garchScaledEntries,
       },
       openPosition,
       latest,
@@ -623,6 +713,10 @@ export class HistoryBacktestEngine {
           ? "止损与实盘一致：ATR 固定/移动止损（用上一根 ATR），盘中触发"
           : `止损与实盘一致：固定 ${(instance.stopLossPct * 100).toFixed(1)}% / 移动回撤 ${(instance.trailingStopPct * 100).toFixed(1)}%，盘中触发、用此前峰值`,
         "回测结束未平仓位不强制平仓，按最后收盘价盯市计入权益",
+        "评价指标：夏普/信息比率按根收益年化（无风险利率 0，信息比率基准为同期买入持有）；Calmar=年化收益/最大回撤；Deflated Sharpe 按调参尝试次数打折，>95% 可信、50%~95% 存疑、<50% 疑似过拟合",
+        mathRisk.garchEnabled || mathRisk.kellyEnabled || mathRisk.varEnabled
+          ? `数学风控已在回测内启用（GARCH ${mathRisk.garchEnabled ? `开·目标波动 ${mathRisk.garchTargetVolPct}%/回看 ${mathRisk.garchLookbackBars} 根` : "关"}；Kelly ${mathRisk.kellyEnabled ? "开·半 Kelly 上限、样本<30 不约束" : "关"}；VaR ${mathRisk.varEnabled ? `开·99% 历史模拟/限额 ${mathRisk.varLimitPct}% 权益/回看 ${mathRisk.varLookbackBars} 根` : "关"}），定仓/预检与实盘同一函数，拦截与降仓原因见信号明细`
+          : "数学风控（GARCH/Kelly/VaR）本次回测未启用，仓位为实例固定比例；勾选后可与实盘同口径对比",
         "回测只模拟，不会下真实单；全局设置开关与 AI 审核不在回测内，实盘下单仍受其约束",
       ],
       warnings,

@@ -8,13 +8,15 @@
  */
 import { Component } from "react";
 import type { ReactElement } from "react";
-import type { StrategyInstanceView } from "../../../src/dashboard/dashboard-types.js";
+import type { GlobalTradingSettings, StrategyInstanceView } from "../../../src/dashboard/dashboard-types.js";
 import type { ApiClient, StrategyBacktestResult } from "../services/ApiClient.js";
 import { FormatService } from "../services/FormatService.js";
 
 interface StrategyBacktestPanelProps {
   api: ApiClient;
   instance: StrategyInstanceView;
+  /** 设置页当前设置：数学风控勾选默认值与参数（目标波动/限额/回看）以此为准。 */
+  settings: GlobalTradingSettings;
   onClose: () => void;
 }
 
@@ -32,6 +34,12 @@ interface StrategyBacktestPanelState {
   /** 手续费/滑点以 % 输入，提交时除以 100。 */
   feePercent: string;
   slippagePercent: string;
+  /** 调参尝试次数（DSR 输入）：为挑参数试过几次就填几，默认 1。 */
+  trialCount: string;
+  /** 数学风控回测开关：初始跟随设置页，勾选只影响本次回测、不改实盘设置。 */
+  mathGarch: boolean;
+  mathKelly: boolean;
+  mathVar: boolean;
   running: boolean;
   error: string | null;
   result: StrategyBacktestResult | null;
@@ -71,8 +79,14 @@ const MIN_CANDLES = 130;
 export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps, StrategyBacktestPanelState> {
   public constructor(props: StrategyBacktestPanelProps) {
     super(props);
-    // 回测周期默认跟实例实盘周期，用户改选只影响本次回测。
-    this.state = { ...this.state, interval: props.instance.interval };
+    // 回测周期默认跟实例实盘周期；数学风控勾选默认跟随设置页开关。
+    this.state = {
+      ...this.state,
+      interval: props.instance.interval,
+      mathGarch: props.settings.garchEnabled,
+      mathKelly: props.settings.kellyEnabled,
+      mathVar: props.settings.varEnabled,
+    };
   }
 
   public state: StrategyBacktestPanelState = {
@@ -86,6 +100,10 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
     initialCapital: "10000",
     feePercent: "0.05",
     slippagePercent: "0.05",
+    trialCount: "1",
+    mathGarch: false,
+    mathKelly: false,
+    mathVar: false,
     running: false,
     error: null,
     result: null,
@@ -152,6 +170,8 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
         initialCapital: Number(s.initialCapital),
         feeRate: Number(s.feePercent) / 100,
         slippageRate: Number(s.slippagePercent) / 100,
+        trialCount: Number(s.trialCount),
+        mathRisk: { garchEnabled: s.mathGarch, kellyEnabled: s.mathKelly, varEnabled: s.mathVar },
       });
       this.setState({ result });
     } catch (error) {
@@ -296,6 +316,27 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
               <label>滑点 %（单边）</label>
               <input className="input" inputMode="decimal" value={s.slippagePercent} onChange={(e) => this.setState({ slippagePercent: e.target.value })} />
             </div>
+            <div className="field">
+              <label>调参尝试次数（DSR 防过拟合，试过几次填几）</label>
+              <input className="input" inputMode="numeric" value={s.trialCount} onChange={(e) => this.setState({ trialCount: e.target.value })} />
+            </div>
+            <div className="field">
+              <label>数学风控（参数取设置页，勾选只影响本次回测）</label>
+              <div className="row" style={{ gap: 12, flexWrap: "wrap" }}>
+                <label className="small">
+                  <input type="checkbox" checked={s.mathGarch} onChange={(e) => this.setState({ mathGarch: e.target.checked })} />
+                  {" "}GARCH 降仓（目标 {this.props.settings.garchTargetVolPct}%）
+                </label>
+                <label className="small">
+                  <input type="checkbox" checked={s.mathKelly} onChange={(e) => this.setState({ mathKelly: e.target.checked })} />
+                  {" "}Kelly 上限
+                </label>
+                <label className="small">
+                  <input type="checkbox" checked={s.mathVar} onChange={(e) => this.setState({ mathVar: e.target.checked })} />
+                  {" "}VaR 预检（限额 {this.props.settings.varLimitPct}% 权益）
+                </label>
+              </div>
+            </div>
           </div>
 
           {s.error && <div className="strategy-form-error">{s.error}</div>}
@@ -322,6 +363,15 @@ export class StrategyBacktestPanel extends Component<StrategyBacktestPanelProps,
                 <div><span>实际交易 / 胜率</span><strong>{result.summary.totalTrades} 笔 · {result.summary.winRatePct.toFixed(1)}%</strong><small>已平仓盈 {result.summary.winningTrades} / 亏 {result.summary.losingTrades}</small></div>
                 <div><span>最大回撤</span><strong className="down">{result.summary.maxDrawdownPct.toFixed(2)}%</strong><small>盈亏比 {result.summary.profitFactor < 0 ? "∞" : result.summary.profitFactor.toFixed(2)}</small></div>
                 <div><span>形态信号（不等于下单）</span><strong>买形态 {result.summary.buySignals} · 卖形态 {result.summary.sellSignals}</strong><small>排队入场 {result.summary.queuedEntrySignals} · 未入场 {result.summary.ignoredBuySignals}；排队平仓 {result.summary.queuedExitSignals} · 未平仓 {result.summary.ignoredSellSignals}</small></div>
+              </div>
+
+              <div className="backtest-summary">
+                <div><span>夏普（年化）</span><strong>{result.summary.metrics.sharpeRatio.toFixed(2)}</strong><small>无风险利率 0；信息比率 {result.summary.metrics.informationRatio.toFixed(2)}（基准买入持有 {result.summary.metrics.benchmarkReturnPct.toFixed(1)}%）</small></div>
+                <div><span>Calmar / 年化收益</span><strong>{result.summary.metrics.calmarRatio.toFixed(2)}</strong><small>年化 {result.summary.metrics.annualizedReturnPct.toFixed(1)}% ÷ 最大回撤 {Math.abs(result.summary.maxDrawdownPct).toFixed(1)}%</small></div>
+                <div><span>最长水下期</span><strong>{result.summary.metrics.maxUnderwaterDays.toFixed(0)} 天</strong><small>{result.summary.metrics.maxUnderwaterBars} 根 {result.interval} K 线未创新高</small></div>
+                <div><span>Deflated Sharpe（尝试 {result.summary.metrics.trialCount} 次）</span><strong className={result.summary.metrics.deflatedSharpePct > 95 ? "up" : result.summary.metrics.deflatedSharpePct >= 50 ? "" : "down"}>{result.summary.metrics.deflatedSharpePct.toFixed(1)}% · {result.summary.metrics.deflatedSharpeVerdict}</strong><small>&gt;95% 可信 / 50%~95% 存疑 / &lt;50% 疑似过拟合</small></div>
+                <div><span>Kelly 建议（事后）</span><strong>{result.summary.kelly.halfKellyCapFraction === null ? "不约束" : `半 Kelly 上限 ${(result.summary.kelly.halfKellyCapFraction * 100).toFixed(1)}%`}</strong><small>{result.summary.kelly.note}</small></div>
+                <div><span>数学风控动作</span><strong>GARCH 降仓 {result.summary.garchScaledEntries} 次</strong><small>Kelly 拦截 {result.summary.kellyBlockedSignals} · VaR 拦截 {result.summary.varBlockedSignals}（原因见信号明细）</small></div>
               </div>
 
               {result.openPosition && (

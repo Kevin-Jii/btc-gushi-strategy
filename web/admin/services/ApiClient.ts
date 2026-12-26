@@ -120,6 +120,10 @@ export interface StrategyBacktestInput {
   initialCapital?: number;
   feeRate?: number;
   slippageRate?: number;
+  /** 调参尝试次数（Deflated Sharpe 输入），默认 1。 */
+  trialCount?: number;
+  /** 数学风控回测开关；参数取设置页当前值，未传跟随设置页开关。 */
+  mathRisk?: { garchEnabled?: boolean; kellyEnabled?: boolean; varEnabled?: boolean };
 }
 
 /** 策略历史回测结果，与后端 HistoryBacktestResult 同口径。 */
@@ -135,7 +139,24 @@ export interface StrategyBacktestResult {
   /** side 是形态方向，不等于下单；action/executed 决定已入场、待入场还是未入场。 */
   signals: Array<{ timestamp: number; side: "BUY" | "SELL"; signal: string; action: "queued-entry" | "queued-exit" | "ignored"; executed: boolean; reason: string; price: number }>;
   equity: Array<{ timestamp: number; equity: number }>;
-  summary: { initialCapital: number; finalEquity: number; totalPnl: number; returnPct: number; maxDrawdownPct: number; totalTrades: number; winningTrades: number; losingTrades: number; winRatePct: number; profitFactor: number; averageWin: number; averageLoss: number; buySignals: number; sellSignals: number; queuedEntrySignals: number; queuedExitSignals: number; ignoredBuySignals: number; ignoredSellSignals: number };
+  summary: {
+    initialCapital: number; finalEquity: number; totalPnl: number; returnPct: number; maxDrawdownPct: number;
+    totalTrades: number; winningTrades: number; losingTrades: number; winRatePct: number; profitFactor: number;
+    averageWin: number; averageLoss: number; buySignals: number; sellSignals: number;
+    queuedEntrySignals: number; queuedExitSignals: number; ignoredBuySignals: number; ignoredSellSignals: number;
+    /** 风险调整评价指标（后端计算）：夏普/信息比率/Calmar/水下期/DSR。 */
+    metrics: {
+      sharpeRatio: number; informationRatio: number; calmarRatio: number; annualizedReturnPct: number;
+      maxUnderwaterBars: number; maxUnderwaterDays: number; benchmarkReturnPct: number;
+      trialCount: number; deflatedSharpePct: number; deflatedSharpeVerdict: string;
+    };
+    /** Kelly 事后建议（全部已平仓交易口径）。 */
+    kelly: {
+      samples: number; winRatePct: number; payoffRatio: number | null;
+      fullKellyFraction: number | null; halfKellyCapFraction: number | null; note: string;
+    };
+    varBlockedSignals: number; kellyBlockedSignals: number; garchScaledEntries: number;
+  };
   openPosition: { entryTimestamp: number; entryPrice: number; quantity: number; margin: number; unrealizedPnl: number; entryReason: string } | null;
   latest: { canOrder: boolean; action: string; signal: string | null; reason: string; at: number; price: number };
   methodology: string[];

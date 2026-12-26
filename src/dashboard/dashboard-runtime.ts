@@ -8,6 +8,7 @@ import { createStrategyConfig } from "../config/strategy.config.js";
 import { loadCandlesFromCsvContent } from "../data/market-data.js";
 import { runBacktest } from "../backtest/backtest-engine.js";
 import { CsvCandleParser, HistoryBacktestEngine } from "../backtest/history-backtest.js";
+import { GarchVolatility, HistoricalVar, KellySizer } from "../risk/math-risk.js";
 import type { AccountBalance } from "../exchange/trading-types.js";
 import { LiveTrader } from "../live/live-trader.js";
 import type { LiveTraderAction, LiveTraderStatus } from "../live/live-trader.js";
@@ -103,6 +104,8 @@ export class DashboardRuntime {
       autoLeverage: Number(process.env.OKX_AUTO_LEVERAGE ?? 3),
       getDailyPnlUsdt: () => this.dailyPnl().total,
       onTradeBlocked: (detail) => this.addActivity({ type: "system", title: "下单被全局设置拦截", detail }),
+      onRiskNotice: (detail) => this.addActivity({ type: "system", title: "数学风控定仓", detail }),
+      getStrategyTradeReturns: (strategyId) => this.strategyTradeReturns(strategyId),
       onAiReview: (input, result) => { const inferredStrategyId = String(input.evaluation.signal.buy) === "MACD_KDJ_BUY" || String(input.evaluation.signal.sell) === "MACD_KDJ_EXIT" ? "macd-kdj-momentum" : "gushi-ma"; const strategyId = this.trader.getStatus().positionStrategyId ?? inferredStrategyId; return this.repository?.saveAiReview({ strategyId, strategyName: this.trader.strategyNames[strategyId], strategyVersion: "1.0.0", interval: this.runtime.client.interval ?? this.runtime.interval, input, result }); },
     });
   }
@@ -462,6 +465,48 @@ export class DashboardRuntime {
     return { realized, unrealized, total: realized + unrealized };
   }
 
+  /**
+   * 某策略已平仓交易保证金收益率（升序）：Kelly 样本。
+   * 订单只存已实现价格收益百分比，保证金收益 ≈ 价格收益 × 该类型实例杠杆
+   * （忽略手续费的近似，设置页文案明示）；无对应实例时杠杆按 3 近似。
+   */
+  private strategyTradeReturns(strategyId: string): number[] {
+    const instance = this.strategyInstances.find((item) => item.type === strategyId && item.enabled)
+      ?? this.strategyInstances.find((item) => item.type === strategyId);
+    const leverage = instance?.leverage ?? 3;
+    return this.orders
+      .filter((order) => order.strategyId === strategyId && order.side === "SELL" && order.realizedProfitPercent !== undefined)
+      .sort((a, b) => a.timestamp - b.timestamp)
+      .map((order) => ((order.realizedProfitPercent ?? 0) / 100) * leverage);
+  }
+
+  /** 数学风控当前读数：用当前标的已收盘 K 线算 GARCH/VaR，Kelly 按两策略历史成交。 */
+  private mathRiskRuntime(): DashboardState["settingsRuntime"]["mathRisk"] {
+    const status = this.trader.getStatus();
+    const interval = this.runtime.client.interval ?? this.runtime.interval;
+    const closes = status.recentCandles.map((candle) => candle.close);
+    const forecast = GarchVolatility.forecastAnnualizedVol(closes, interval, this.globalSettings.garchLookbackBars);
+    const varEstimate = HistoricalVar.estimate(closes, this.globalSettings.varLookbackBars);
+    return {
+      interval,
+      garchForecastVolPct: forecast === null ? null : forecast * 100,
+      garchScale: forecast === null ? 1 : GarchVolatility.scaleFactor(forecast, this.globalSettings.garchTargetVolPct),
+      var99Pct: varEstimate?.var99Pct ?? null,
+      cvar99Pct: varEstimate?.cvar99Pct ?? null,
+      kelly: (["gushi-ma", "macd-kdj-momentum"] as const).map((strategyId) => {
+        const estimate = KellySizer.estimate(this.strategyTradeReturns(strategyId));
+        return {
+          strategyId,
+          samples: estimate.samples,
+          winRatePct: estimate.winRatePct,
+          payoffRatio: estimate.payoffRatio,
+          halfKellyCapPct: estimate.halfKellyCapFraction === null ? null : estimate.halfKellyCapFraction * 100,
+          note: estimate.note,
+        };
+      }),
+    };
+  }
+
   /** 设置运行态组装：当日盈亏与停机触发状态，设置页直接展示不自己算。 */
   private settingsRuntime(): DashboardState["settingsRuntime"] {
     const pnl = this.dailyPnl();
@@ -470,6 +515,7 @@ export class DashboardRuntime {
       dailyUnrealizedPnl: pnl.unrealized,
       dailyPnl: pnl.total,
       dailyLossLimitReached: this.globalSettings.dailyMaxLossUsdt > 0 && pnl.total <= -this.globalSettings.dailyMaxLossUsdt,
+      mathRisk: this.mathRiskRuntime(),
     };
   }
 
@@ -715,6 +761,8 @@ export class DashboardRuntime {
       instanceId?: unknown; source?: unknown; csv?: unknown; interval?: unknown;
       limit?: unknown; startTime?: unknown; endTime?: unknown;
       initialCapital?: unknown; feeRate?: unknown; slippageRate?: unknown;
+      trialCount?: unknown;
+      mathRisk?: { garchEnabled?: unknown; kellyEnabled?: unknown; varEnabled?: unknown };
     };
     const instance = this.strategyInstances.find((item) => item.id === parsed.instanceId);
     if (!instance) throw new Error("策略实例不存在，请刷新策略列表后重试");
@@ -772,11 +820,24 @@ export class DashboardRuntime {
         );
       }
     }
+    // 数学风控：参数（目标波动/限额/回看）取设置页当前值，
+    // 开关以回测弹窗勾选为准（未传则跟随设置页开关），与实盘同一计算口径。
+    const boolOr = (value: unknown, fallback: boolean): boolean => (typeof value === "boolean" ? value : fallback);
     return HistoryBacktestEngine.run(instance, candles, source, {
       interval: backtestInterval,
       ...(parsed.initialCapital !== undefined ? { initialCapital: Number(parsed.initialCapital) } : {}),
       ...(parsed.feeRate !== undefined ? { feeRate: Number(parsed.feeRate) } : {}),
       ...(parsed.slippageRate !== undefined ? { slippageRate: Number(parsed.slippageRate) } : {}),
+      ...(parsed.trialCount !== undefined ? { trialCount: Number(parsed.trialCount) } : {}),
+      mathRisk: {
+        garchEnabled: boolOr(parsed.mathRisk?.garchEnabled, this.globalSettings.garchEnabled),
+        garchTargetVolPct: this.globalSettings.garchTargetVolPct,
+        garchLookbackBars: this.globalSettings.garchLookbackBars,
+        kellyEnabled: boolOr(parsed.mathRisk?.kellyEnabled, this.globalSettings.kellyEnabled),
+        varEnabled: boolOr(parsed.mathRisk?.varEnabled, this.globalSettings.varEnabled),
+        varLimitPct: this.globalSettings.varLimitPct,
+        varLookbackBars: this.globalSettings.varLookbackBars,
+      },
     }, warnings);
   }
 

@@ -61,5 +61,12 @@ export interface LiveTraderOptions {
   getDailyPnlUsdt?: () => number;
   /** 设置开关拦截下单时回调：仪表盘据此写活动日志，前端可见不静默。 */
   onTradeBlocked?: (detail: string) => void;
+  /** 数学风控降仓/样本不足提示回调：仪表盘写活动日志（不拦截下单）。 */
+  onRiskNotice?: (detail: string) => void;
+  /**
+   * 某策略已平仓交易保证金收益率（升序，净盈亏/保证金）：Kelly 上限样本。
+   * 由仪表盘按历史订单计算；未提供时 Kelly 样本为 0（不约束并明示）。
+   */
+  getStrategyTradeReturns?: (strategyId: "gushi-ma" | "macd-kdj-momentum") => number[];
 }
 

@@ -7,6 +7,8 @@
  * - 止损卖出单独控制：总开关/自动开关/方向都不拦止损，
  *   只有打开危险开关「禁止止损卖出」才会连止损一起停。
  * - 金额上限 0=不限制；单笔按保证金、持仓按名义价值，超出自动缩量。
+ * - 数学风控（GARCH/Kelly/VaR）默认关闭，只管策略入场定仓/预检；
+ *   开启前先看 docs/数学方法第一批验收.md 的 ETH 对比，实盘先关自动观察。
  */
 import { Component } from "react";
 import type { ReactElement } from "react";
@@ -51,6 +53,39 @@ const AMOUNT_FIELDS: Array<{
   },
 ];
 
+/** 数学风控数值参数：键名 + 名称 + 单位 + 说明，与后端校验范围一致。 */
+const MATH_FIELDS: Array<{
+  key: "garchTargetVolPct" | "garchLookbackBars" | "varLimitPct" | "varLookbackBars";
+  label: string;
+  unit: string;
+  description: string;
+}> = [
+  {
+    key: "garchTargetVolPct",
+    label: "GARCH 目标年化波动率（%）",
+    unit: "%",
+    description: "预测波动高于目标时按比例降仓（只降不升）。ETH 验收用 60%，改小降仓更狠，属调参、回测时计入尝试次数。",
+  },
+  {
+    key: "garchLookbackBars",
+    label: "GARCH 回看根数",
+    unit: "根",
+    description: "用最近这么多根已收盘 K 线拟合波动率。实盘只加载 300 根历史，设超过 300 实际按已有根数算。",
+  },
+  {
+    key: "varLimitPct",
+    label: "单笔 VaR 限额（% 权益）",
+    unit: "% 权益",
+    description: "预估单笔 99% VaR 超过此比例拦截开仓。ETH 验收：10% 在 1d 周期误拦严重，长周期慎开或调大限额。",
+  },
+  {
+    key: "varLookbackBars",
+    label: "VaR 回看根数",
+    unit: "根",
+    description: "历史模拟法用最近这么多根收益算 99% 尾部分位与 CVaR。",
+  },
+];
+
 export class SettingsPage extends Component<SettingsPageProps, SettingsPageState> {
   public state: SettingsPageState = { savingKey: null, drafts: {}, error: null };
 
@@ -92,6 +127,51 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
     if (value === this.props.state.settings[key]) return;
     void this.save(key, { [key]: value } as Partial<GlobalTradingSettings>);
   };
+
+  /** 数学风控数值提交：失焦/回车触发，范围以后端校验为准，失败提示并回滚。 */
+  private commitMathNumber = (key: (typeof MATH_FIELDS)[number]["key"]): void => {
+    const draft = this.state.drafts[key];
+    if (draft === undefined) return;
+    const value = Number(draft);
+    this.setState((prev) => {
+      const drafts = { ...prev.drafts };
+      delete drafts[key];
+      return { drafts };
+    });
+    if (!Number.isFinite(value) || value <= 0) {
+      this.setState({ error: "数学风控参数必须是大于 0 的数字" });
+      return;
+    }
+    if (value === this.props.state.settings[key]) return;
+    void this.save(key, { [key]: value } as Partial<GlobalTradingSettings>);
+  };
+
+  private renderMathNumber(field: (typeof MATH_FIELDS)[number], settings: GlobalTradingSettings): ReactElement {
+    const draft = this.state.drafts[field.key];
+    return (
+      <div className="setting-row" key={field.key}>
+        <div className="setting-text">
+          <div className="setting-label">
+            {field.label}
+            <span className="badge">{settings[field.key]} {field.unit}</span>
+          </div>
+          <div className="small muted">{field.description}</div>
+        </div>
+        <input
+          className="input setting-amount"
+          type="number"
+          min={0}
+          step="any"
+          inputMode="decimal"
+          value={draft ?? String(settings[field.key])}
+          disabled={this.state.savingKey !== null}
+          onChange={(event) => this.setState((prev) => ({ drafts: { ...prev.drafts, [field.key]: event.target.value } }))}
+          onBlur={() => this.commitMathNumber(field.key)}
+          onKeyDown={(event) => { if (event.key === "Enter") (event.target as HTMLInputElement).blur(); }}
+        />
+      </div>
+    );
+  }
 
   private renderDirection(settings: GlobalTradingSettings): ReactElement {
     const options: Array<{ mode: StrategyDirectionMode; label: string }> = [
@@ -246,6 +326,51 @@ export class SettingsPage extends Component<SettingsPageProps, SettingsPageState
               </span>
             </div>
           </div>
+        </GlassCard>
+
+        <GlassCard title="数学风控（第一批，默认关闭）">
+          <div className="small muted">
+            只管策略入场定仓/预检，不拦止损与手动交易；降仓与拦截都写运行日志。
+            ETH 三周期验收结论见 docs/数学方法第一批验收.md：GARCH 三周期回撤与 Calmar 全改善但未达 10 个百分点硬线，
+            Kelly 样本足时上限约 19%~21%（远低于现 50%），VaR 10% 限额在 1d/4h 误拦严重。
+            开启任何一项前先关自动交易观察一轮日志，再开自动。
+          </div>
+          <SettingToggle
+            label="GARCH 波动率动态仓位"
+            description={`高波动自动降仓、只降不升（缩放下限 10%）。当前 ${runtime.mathRisk.interval} 预测年化波动 ${runtime.mathRisk.garchForecastVolPct === null ? "样本不足" : `${runtime.mathRisk.garchForecastVolPct.toFixed(0)}%`}，按目标 ${settings.garchTargetVolPct}% 缩放因子 ${runtime.mathRisk.garchScale.toFixed(2)}。`}
+            checked={settings.garchEnabled}
+            busy={busy}
+            onChange={this.toggle("garchEnabled", "GARCH 波动率动态仓位")}
+          />
+          {MATH_FIELDS.slice(0, 2).map((field) => this.renderMathNumber(field, settings))}
+          <SettingToggle
+            label="Kelly 半 Kelly 仓位上限"
+            description="按策略历史胜率/赔率算仓位上限，与实例仓位取小；已平仓样本 <30 笔不约束并在日志明示。注意：上限算出为 0 时会拦截一切新开仓且不会自愈（无新交易就没有新样本），需人工关闭本开关恢复。实盘样本按已实现价格收益×杠杆近似保证金收益。"
+            checked={settings.kellyEnabled}
+            busy={busy}
+            onChange={this.toggle("kellyEnabled", "Kelly 半 Kelly 仓位上限")}
+          />
+          {runtime.mathRisk.kelly.map((item) => (
+            <div className="setting-row" key={item.strategyId}>
+              <div className="setting-text">
+                <div className="setting-label">
+                  {item.strategyId === "gushi-ma" ? "葛氏" : "MACD+KDJ"} Kelly 读数
+                  <span className="badge">
+                    {item.halfKellyCapPct === null ? "不约束" : `上限 ${item.halfKellyCapPct.toFixed(1)}%`}
+                  </span>
+                </div>
+                <div className="small muted">{item.note}</div>
+              </div>
+            </div>
+          ))}
+          <SettingToggle
+            label="VaR/CVaR 事前限额"
+            description={`开仓预检：预估单笔 99% VaR（名义/权益 × 标的单根 VaR）超限额拦截并记日志；持仓中不强平。当前 ${runtime.mathRisk.interval} 单根 VaR ${runtime.mathRisk.var99Pct === null ? "样本不足" : `${runtime.mathRisk.var99Pct.toFixed(1)}%`}、CVaR ${runtime.mathRisk.cvar99Pct === null ? "样本不足" : `${runtime.mathRisk.cvar99Pct.toFixed(1)}%`}。`}
+            checked={settings.varEnabled}
+            busy={busy}
+            onChange={this.toggle("varEnabled", "VaR/CVaR 事前限额")}
+          />
+          {MATH_FIELDS.slice(2).map((field) => this.renderMathNumber(field, settings))}
         </GlassCard>
       </div>
     );

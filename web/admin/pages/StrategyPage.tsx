@@ -84,6 +84,7 @@ export class StrategyPage extends Component<StrategyPageProps, StrategyPageState
           <StrategyBacktestPanel
             api={api}
             instance={this.state.backtesting}
+            settings={state.settings}
             onClose={() => this.setState({ backtesting: null })}
           />
         )}

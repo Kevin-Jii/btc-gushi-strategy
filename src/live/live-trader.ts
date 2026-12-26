@@ -18,6 +18,7 @@ import { TradeLock } from "../utils/trade-lock.js";
 import { LiveStrategyEvaluator } from "./live-strategy-evaluator.js";
 import { ChartInterval } from "../exchange/interval.js";
 import { GlobalTradingSettingsModel, type CloseKind, type GlobalTradingSettings, type TradeSource } from "../control/global-trading-settings.js";
+import { EntrySizer } from "../risk/math-risk.js";
 
 export type { LiveTraderAction, LiveTraderOptions, LiveTraderStatus } from "./live-trader-types.js";
 
@@ -394,7 +395,26 @@ export class LiveTrader {
       const leverage = this.strategyParams[entryStrategyId]?.leverage ?? this.options.autoLeverage ?? 3;
       const balances = await this.client.getBalances();
       const freeQuote = balances.find((balance) => balance.asset === this.currentQuoteAsset)?.free ?? 0;
-      const desiredMargin = freeQuote * (this.strategyParams[entryStrategyId]?.positionFraction ?? this.options.positionFraction);
+      // 数学风控定仓（GARCH 只降不升 / Kelly 半 Kelly 上限 / VaR 预检）：
+      // 与回测同一 EntrySizer，只管策略入场；拦截写活动日志，降仓也打日志不静默。
+      const sizing = EntrySizer.plan({
+        settings: this.globalSettings,
+        instanceFraction: this.strategyParams[entryStrategyId]?.positionFraction ?? this.options.positionFraction,
+        leverage,
+        interval: this.client.interval ?? "1d",
+        closes: this.candles.slice(-1000).map((item) => item.close),
+        tradeReturns: this.options.getStrategyTradeReturns?.(entryStrategyId) ?? [],
+      });
+      if (!sizing.allowed) {
+        this.notifyBlocked(`${entryStrategyId} 入场信号 ${entryEvaluation.signal.buy}：${sizing.blockReason}`);
+        return;
+      }
+      if (sizing.notes.length > 0) {
+        const detail = `${entryStrategyId} 入场信号 ${entryEvaluation.signal.buy}：${sizing.notes.join("；")}`;
+        logger.info(`数学风控定仓：${detail}`);
+        try { this.options.onRiskNotice?.(detail); } catch { /* 日志回调失败不影响交易主流程 */ }
+      }
+      const desiredMargin = freeQuote * sizing.marginFraction;
       const guard = GlobalTradingSettingsModel.checkEntry(
         this.globalSettings, "strategy", desiredMargin, leverage, this.options.getDailyPnlUsdt?.() ?? 0,
       );

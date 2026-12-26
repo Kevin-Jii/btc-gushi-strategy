@@ -6,3 +6,6 @@ web/dist/
 *.log
 docs/
 .claude
+data/
+.idea
+/claude

@@ -159,6 +159,26 @@ export interface DashboardState {
     dailyUnrealizedPnl: number;
     dailyPnl: number;
     dailyLossLimitReached: boolean;
+    /** 数学风控当前读数（设置页展示）：GARCH 预测波动/缩放、VaR/CVaR、两策略 Kelly。 */
+    mathRisk: {
+      /** 当前标的周期（GARCH/VaR 的计算粒度）。 */
+      interval: string;
+      garchForecastVolPct: number | null;
+      /** 按当前目标波动算的缩放因子（≤1，只降不升）。 */
+      garchScale: number;
+      /** 标的单根 99% VaR / CVaR（%），样本不足为 null。 */
+      var99Pct: number | null;
+      cvar99Pct: number | null;
+      kelly: Array<{
+        strategyId: string;
+        samples: number;
+        winRatePct: number;
+        payoffRatio: number | null;
+        /** 半 Kelly 上限（保证金比例 %）；样本不足为 null。 */
+        halfKellyCapPct: number | null;
+        note: string;
+      }>;
+    };
   };
   executions: StrategyExecution[];
 }
