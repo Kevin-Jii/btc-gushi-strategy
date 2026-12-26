@@ -1,141 +1,211 @@
-# BTC GuShi Strategy
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="BTC GuShi Strategy" width="100%" />
+</p>
 
-This project implements the quantitative GuShi MA strategy as a TypeScript
-backtesting engine and OKX live executor. Live trading only （只跑实盘，模拟盘已取消）;
-startup requires an explicit confirmation environment variable.
+<p align="center">
+  <img src="https://img.shields.io/badge/TypeScript-7-3178C6?logo=typescript&logoColor=white" alt="TypeScript 7" />
+  <img src="https://img.shields.io/badge/Node.js-ESM-339933?logo=node.js&logoColor=white" alt="Node.js" />
+  <img src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black" alt="React 19" />
+  <img src="https://img.shields.io/badge/Vite-8-646CFF?logo=vite&logoColor=white" alt="Vite 8" />
+  <img src="https://img.shields.io/badge/lightweight--charts-5.2-2962FF" alt="lightweight-charts 5.2" />
+  <img src="https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL" />
+  <img src="https://img.shields.io/badge/OKX-实盘-000000" alt="OKX 实盘" />
+  <img src="https://img.shields.io/badge/LangChain-AI审核-1C3C3C" alt="LangChain" />
+</p>
 
-## Run a backtest
+<p align="center">
+  <strong>葛氏量化交易终端</strong> · OKX 实盘 · 任意币种 · 策略实例 · 历史回测
+</p>
 
-The CSV must contain this header and one daily candle per row:
+> ⚠️ **只跑实盘**：下单即真实资金成交。启动前请确认自动交易开关状态，先小仓位验证，再逐步放开。
 
-```csv
-timestamp,open,high,low,close,volume
-2025-01-01,93400,95000,92000,94500,12345
+## 目录
+
+- [简介](#简介)
+- [功能特性](#功能特性)
+- [架构概览](#架构概览)
+- [快速开始](#快速开始)
+- [使用说明](#使用说明)
+- [项目结构](#项目结构)
+- [脚本命令](#脚本命令)
+- [安全提醒](#安全提醒)
+- [文档索引](#文档索引)
+- [许可证](#许可证)
+
+## 简介
+
+BTC GuShi Strategy 是个人量化交易终端：以葛氏八法则（MA20 / MA60 / MA120）与 MACD+KDJ 为核心策略，连接 OKX 永续合约实盘，提供实时 K 线图表、策略实例管理、全局风险开关与严格历史回测。
+
+- 标的走 OKX 实时查询，任意 USDT 永续币种可选，默认 `BTC-USDT-SWAP`
+- 策略只处理已收盘 K 线，信号收盘确认，避免未来数据
+- 密钥只留在 Node.js 后端，前端只接收脱敏后的账户、行情与策略状态
+
+## 功能特性
+
+| 模块 | 说明 |
+| --- | --- |
+| 实时图表 | TradingView 开源库 lightweight-charts；指标开关（MA / EMA / MACD / KDJ / RSI / VOL）、画线、信号标记、全屏；最后一根 K 线随 tick 实时跳动 |
+| 币种与周期 | OKX instruments 实时查询任意币种；周期 1m / 5m / 15m / 1h / 1d / 1w / 1M，切换带局部 loading |
+| 策略实例 | 新增 / 编辑 / 启停 / 删除策略实例（葛氏、MACD+KDJ），含标的、周期、仓位比例、杠杆与止损参数，持久化存储 |
+| 历史回测 | OKX 历史 K 线或 CSV 导入；周期可选 4h / 1d / 1w 等；严格按策略逐根回测，给出交易明细、胜率、回撤与最后一根可下单结论 |
+| 全局开关 | 总开关熔断、自动交易、方向控制、禁止新开仓、禁止策略卖出已有仓位、仓位上限、每日最大亏损停机 |
+| AI 审核 | LangChain 结构化审核（默认关闭），建议 / 否决两种模式；AI 无下单工具，止损与确定性退出优先 |
+| 连接恢复 | 代理支持（`HTTPS_PROXY`）、初始化失败后台自动重试、断线重连、全屏连接状态页 |
+| 界面 | 专业终端骨架 + 毛玻璃质感，深浅双主题，高密度、数字等宽右对齐 |
+
+## 架构概览
+
+```text
+┌─────────────┐   /api · /ws    ┌──────────────────┐   REST / WebSocket   ┌─────────┐
+│  React 前端  │ ──────────────▶ │  Node.js 后端     │ ───────────────────▶ │   OKX   │
+│  web/admin  │ ◀────────────── │  src/dashboard   │ ◀─────────────────── │  实盘    │
+└─────────────┘   状态推送       └────────┬─────────┘                      └─────────┘
+                                          │
+                          ┌───────────────┼────────────────┐
+                          ▼               ▼                ▼
+                     策略引擎         风险开关          PostgreSQL
+                    src/strategies   src/control     src/persistence
 ```
 
-Then run:
+- **策略层**只产出信号，不直接下单；**执行层**负责下单、止损与持仓同步；**开关层**在下单前统一校验拦截。
+- 执行引擎同一时刻订阅一个标的 + 周期：只有已启用且与当前图表一致的策略实例真正运行，其余明确显示未运行原因。
+
+## 快速开始
+
+### 环境要求
+
+- Node.js（支持 ESM 的当前版本）与 npm
+- OKX 实盘 API Key（交易权限，按需绑定 IP 白名单）
+- 可选：PostgreSQL（不启用时策略实例与设置降级存本地 JSON 文件）
+- 可选：出站代理（直连 OKX 失败时，如 Clash）
+
+### 安装与配置
 
 ```bash
 npm install
-npm run backtest -- data/btc-usdt/BTCUSDT-1d.csv
+cp .env.example .env   # 然后编辑 .env 填入自己的值
 ```
 
-Optional environment variables are `INITIAL_CAPITAL`, `FEE_RATE`,
-`POSITION_FRACTION`, and `CANDLES_CSV`. The default position fraction comes
-from `targetPercent` in `src/config/strategy.config.ts`.
+`.env` 配置项（密钥只填本地，不要提交到 git）：
 
-## Module map
+| 变量 | 必填 | 说明 |
+| --- | --- | --- |
+| `OKX_API_KEY` | 是 | OKX 实盘 API Key |
+| `OKX_API_SECRET` | 是 | OKX 实盘 API Secret |
+| `OKX_API_PASSPHRASE` | 是 | OKX 实盘 Passphrase |
+| `OKX_LIVE_CONFIRM` | 是 | 实盘确认行，固定填 `I_UNDERSTAND_LIVE_TRADING`，没有不启动 |
+| `HTTPS_PROXY` | 否 | 出站代理，如 `http://127.0.0.1:7897`（端口以 Clash 实际混合端口为准） |
+| `DASHBOARD_TOKEN` | 否 | 后台访问令牌；设置后需带令牌登录一次 |
+| `VITE_PORT` | 否 | 前端端口，默认 `15173` |
+| `DASHBOARD_PORT` | 否 | 后端端口，默认 `18787` |
+| `DASHBOARD_HOST` | 否 | 后端监听地址，默认 `127.0.0.1` |
+| `POSTGRES_PASSWORD` | 否 | 本地 Docker PostgreSQL 密码（`docker compose up -d postgres` 时） |
 
-- `src/data`: candle types, CSV loading, and no-look-ahead indicators.
-- `src/indicators`: moving averages, bias, volume averages, support, and resistance.
-- `src/strategy`: G1-G8 rules, trend filter, and per-bar evaluation.
-- `src/risk`: fixed/trailing stops and cooldown bookkeeping.
-- `src/backtest`: spot execution simulation and performance statistics.
-- `src/exchange`: Binance and OKX Spot REST/WebSocket adapters, symbol filters, and order precision.
-- `src/live`: close-only K-line strategy runner with balance/order synchronization.
-- `src/ai`: LangChain 结构化策略审核器；默认关闭，可配置为建议或入场否决模式。
-- `src/dashboard`: dashboard server, state aggregation, REST `/api/state`, `/api/orders`, `/api/ai-reviews`, `/api/performance`, and browser WebSocket `/ws`.
-- `src/persistence`: PostgreSQL schema/repository for confirmed orders, AI reviews, and realized performance.
-- `web/components`: independent React panels for market chart, assets, position, activity, metrics, AI审核、top bar, and sidebar。
-
-Useful checks:
-
-```bash
-npm run check
-npm run build
-npm test
-```
-
-## 交易所
-
-当前只支持 OKX 实盘（见下方「OKX 实盘」）。策略只处理已收盘 K 线，
-下单前按交易所交易规则校验精度与最小下单量。密钥不要写进源码或日志。
-
-## Start the visual dashboard
-
-The dashboard keeps API credentials on the Node.js server. The React page only
-receives sanitized account, strategy, market, and activity state.
+### 启动
 
 ```bash
 npm run dev
 ```
 
-This starts the backend first, waits for its health check, then starts the
-Vite frontend. Open `http://127.0.0.1:15173`; Vite proxies `/api` and `/ws`
-to the backend on port `18787`. Ports are configurable: frontend via
-`VITE_PORT` (or `PORT`), backend via `DASHBOARD_PORT` (in `.env` or the
-shell environment). `npm run start` builds and serves the frontend from the
-backend directly at `http://127.0.0.1:18787`.
+启动脚本先起后端、等健康检查通过后再起前端。浏览器打开：
 
-If `DASHBOARD_TOKEN` is set, log in once by opening
-`http://127.0.0.1:15173/?token=<DASHBOARD_TOKEN>` (dev) or
-`http://127.0.0.1:18787/?token=<DASHBOARD_TOKEN>` (backend-served); the
-backend then sets an HttpOnly cookie for subsequent requests.
+- 前端（开发）：<http://127.0.0.1:15173>
+- 后端健康检查：<http://127.0.0.1:18787/api/health>
 
-The backend-only command remains available as `npm run dashboard` for server
-diagnostics. PostgreSQL persistence is enabled by default; set `DATABASE_URL` to your PostgreSQL connection string. For a local database, run `docker compose up -d postgres` after copying `.env.example` to `.env`. To intentionally run without persistence, set `POSTGRES_ENABLED=false`. The schema is applied automatically at dashboard startup. Historical replay APIs support filters such as `/api/orders?symbol=BTC-USDT&side=SELL&limit=100`, `/api/ai-reviews?limit=100`, and `/api/performance?strategyId=gushi-ma`.
-
-Backtesting remains available through
-`npm run backtest -- data/btc-usdt/BTCUSDT-1d.csv`.
-
-## OKX 实盘（只跑实盘）
-
-模拟盘已取消，本项目只跑实盘，下单即真实资金成交。在 `.env` 中配置实盘
-API Key、Secret、Passphrase，并加确认行（没有不启动）：
-
-```env
-OKX_API_KEY=
-OKX_API_SECRET=
-OKX_API_PASSPHRASE=
-OKX_LIVE_CONFIRM=I_UNDERSTAND_LIVE_TRADING
-# 直连 OKX 失败时走代理（端口以 Clash 实际混合端口为准）
-HTTPS_PROXY=http://127.0.0.1:7897
-```
-
-启动：
+生产式运行（构建后由后端直接托管前端）：
 
 ```bash
-npm run dev        # 后台管理系统（先起后端再起前端）
-npm run okx-live   # 仅命令行策略
+npm run start   # 打开 http://127.0.0.1:18787
 ```
 
-`OKX_MODE` 不再需要；若仍设为 demo 会明确报错。密钥只放本地 `.env`，不要写进前端代码。
+若设置了 `DASHBOARD_TOKEN`，首次打开带令牌的地址登录：`http://127.0.0.1:15173/?token=<DASHBOARD_TOKEN>`，后端会写入 HttpOnly Cookie，后续请求自动携带。
 
-## 代理（Clash 等）
+## 使用说明
 
-Node 后端不读系统代理。直连 OKX 失败时，在 `.env` 里设置（端口以 Clash 仪表盘实际混合端口为准，Clash Verge 默认 7897）：
+### 图表与币种
 
-```env
-HTTPS_PROXY=http://127.0.0.1:7897
+- 顶部币种筛选走 OKX 实时查询，输入如 `ETH` / `SOL` 搜索切换，默认 BTC。
+- 周期切换时图表局部 loading；指标、画线（按币种 + 周期持久化）、全屏在图表工具栏。
+
+### 策略实例
+
+策略页可新增 / 编辑 / 启停 / 删除实例：选类型（葛氏 / MACD+KDJ）、标的、周期、仓位比例、杠杆与止损。内置默认实例不可删除，只能停用。实例存 PostgreSQL，未启用时存 `data/strategy-instances.json`，重启不丢。
+
+### 历史回测
+
+策略列表每行「历史回测」按钮：
+
+- 数据来源：OKX 历史 K 线（300–5000 根，起止时间留空按根数往前拉）或导入 CSV
+- 回测周期可选 4h / 1d / 1w 等，可与实盘周期不同，只影响本次模拟
+- 严格口径：信号与实盘同一函数、只用已收盘 K 线、收盘确认后下一根开盘成交（含手续费与滑点），无未来数据
+- 结果区分「形态信号」与「实际入场」：趋势过滤未通过等未入场信号灰显并注明原因，不计入交易明细
+
+### 全局设置开关
+
+设置页统一管理，改动即时保存生效、变更写日志：
+
+| 开关 | 作用 |
+| --- | --- |
+| 全局交易总开关 | 熔断：手动与策略下单全拦（止损不受影响，保命优先） |
+| 自动交易总开关 | 关闭后策略不入场、不信号卖出，实例启用状态保留 |
+| 方向控制 | 双向 / 只买不卖 / 只卖不买 |
+| 禁止新开仓 | 只允许平仓 / 减仓 |
+| 禁止策略卖出已有仓位 | 拦信号卖出，止损仍生效 |
+| 禁止止损卖出 | 危险开关，默认关，开启需二次确认 |
+| 仓位上限 | 单笔最大保证金、最大持仓名义价值（0 = 不限制） |
+| 每日最大亏损停机 | 达到上限自动关闭自动交易并告警（0 = 不限制） |
+
+手动交易只受全局总开关约束，其余开关只管策略自动下单。被拦截的下单会写活动日志并注明原因，不静默吞掉。
+
+## 项目结构
+
+```text
+btc-gushi-strategy/
+├── web/admin/          # React 前端（页面 / 组件 / 服务 / 样式，一文件一组件）
+├── src/
+│   ├── strategies/     # 策略：葛氏、MACD+KDJ、core 抽象
+│   ├── indicators/     # 指标计算（MA / MACD / KDJ / RSI / ATR 等）
+│   ├── live/           # 实盘运行：信号评估、持仓同步、止损
+│   ├── exchange/       # OKX REST / WebSocket 适配、交易规则、周期定义
+│   ├── control/        # 全局设置与下单前守卫
+│   ├── backtest/       # 历史回测引擎与 CSV 解析
+│   ├── dashboard/      # 后端服务：API、状态推送、鉴权
+│   ├── persistence/    # PostgreSQL 存储
+│   ├── ai/             # LangChain 策略审核（默认关闭）
+│   ├── config/         # 策略与运行配置
+│   ├── data/           # K 线类型与数据加载
+│   ├── risk/           # 止损与冷却
+│   └── utils/          # 代理等工具
+├── scripts/dev.mjs     # 开发启动（先后端后前端）
+├── docs/               # 方案与清单文档
+├── .env.example        # 环境变量模板
+└── package.json
 ```
 
-OKX REST 与 WebSocket 行情/账户流都会走代理；不设置则直连。
+## 脚本命令
 
-## LangChain 策略审核
+| 命令 | 说明 |
+| --- | --- |
+| `npm run dev` | 开发启动：后端健康检查通过后启动前端 |
+| `npm run build` | 类型检查 + 构建后端与前端 |
+| `npm run start` | 构建并由后端托管前端（18787） |
+| `npm test` | 类型检查 + 策略 / 回测 / AI 审核回归测试 |
+| `npm run backtest -- <csv>` | 命令行 CSV 回测 |
+| `npm run okx-live` | 仅命令行实盘策略（无界面） |
 
-LangChain 只接收必要的已收盘 K 线、确定性策略评估和非敏感持仓摘要，API 密钥始终留在 Node.js 后端。
-复制 `.env.example` 后按需配置：
+## 安全提醒
 
-```env
-LANGCHAIN_ENABLED=true
-LANGCHAIN_DECISION_MODE=advisory
-LANGCHAIN_OPENAI_API_KEY=你的 OpenAI API Key
-LANGCHAIN_MODEL=gpt-4o-mini
-```
+- **真实资金风险**：只跑实盘，策略可能亏损；先关自动验页面与开关拦截，再小仓位验证下单 / 平仓 / 止损，最后再开自动。
+- **密钥安全**：API Key 只放本地 `.env`，不要写进源码、前端或日志，不要提交到 git；建议开启 IP 白名单、只给必要权限。
+- **本地使用**：后台默认只监听 `127.0.0.1`；如需对外访问，务必设置 `DASHBOARD_TOKEN` 并自行评估暴露风险。
+- **回测不代表未来**：历史回测含手续费与滑点、口径偏保守，但不构成投资建议。
 
-`advisory` 模式只把 BUY/SELL/HOLD、规则状态、证据和风险显示在 Dashboard 中，不会阻止确定性策略下单。
-`veto` 模式只有在确定性策略已经给出入场信号时才会等待 AI；AI 必须返回 BUY、PASS 且置信度达到
-`LANGCHAIN_MIN_CONFIDENCE`，否则本次入场被否决。AI 没有下单工具，止损和确定性退出逻辑始终优先。
+## 文档索引
 
-没有 API Key、AI 未启用、模型请求失败或返回 HOLD 时，原有策略继续运行；模型异常会以 HOLD 和 UNCERTAIN
-记录在审核历史中。`LANGCHAIN_MIN_INTERVAL_MS` 默认 15 分钟，用于限制模型调用频率。
+- [策略代码优化清单](docs/策略代码优化清单.md) — 策略审计、优化分档与回测对比记录
+- [T01 架构方案](docs/T01架构方案.md) — 总交易员分层架构规划（待拍板，未实施）
+- [冗余清理清单](docs/冗余清理清单.md) — 死代码与依赖清理记录
 
-## 策略页与策略实例
+## 许可证
 
-策略页可新增/编辑/启停/删除策略实例（葛氏或 MACD+KDJ，标的走 OKX 查询，
-含周期、仓位比例、杠杆与止损参数），实例存 PostgreSQL `strategy_instances`
-表，未启用 PostgreSQL 时存 `data/strategy-instances.json`。
-执行引擎同一时刻只订阅一个标的+周期：只有已启用且标的+周期与当前图表
-一致的实例真正运行，其余明确显示未运行原因。内置葛氏与 MACD+KDJ
-默认实例不可删除，只能停用。下单密码已移除；`DASHBOARD_TOKEN` 与
-`OKX_LIVE_CONFIRM` 仍保留。
+私有项目，未经许可不得使用、复制或分发。
