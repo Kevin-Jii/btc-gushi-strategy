@@ -1,5 +1,6 @@
 /**
- * 实盘交易器：收盘 K 线触发策略评估、AI 审核、串行锁下单、止损与持仓同步。
+ * 实盘交易器：收盘 K 线触发策略评估、串行锁下单、止损与持仓同步。
+ * AI 审核只分析记录供复盘，不作为下单门控：入场条件成立（收盘确认）直接下单。
  *  * 主要 class：LiveTrader。口径：只吃已收盘 K 线；先评估止损再更新峰值；
  *  * 手动/自动共用串行锁防并发重复下单；订单状态以交易所返回为准。
  */
@@ -295,7 +296,7 @@ export class LiveTrader {
     return this.withTradeLock(() => this.manualBuyLocked(input));
   }
 
-  /** 手动开空：与开多同一 AI 审核指纹口径（方向进指纹，审多不能下空）。 */
+  /** 手动开空：AI 审核可选参考，不拦单。 */
   public async manualShort(input: { leverage: number; marginAmount: number; contracts?: number }): Promise<void> {
     return this.manualBuy({ ...input, direction: "short" });
   }
@@ -303,7 +304,7 @@ export class LiveTrader {
   private async manualBuyLocked(input: { leverage: number; marginAmount: number; contracts?: number; direction?: "long" | "short" }): Promise<void> {
     const direction = input.direction ?? "long";
     if (this.position) throw new Error(`当前已有${this.position.side === "short" ? "空" : "多"}头持仓，不能重复开仓（反手须先平仓）`);
-    if (this.options.aiAdvisor?.enabled && (this.manualReviewFingerprint !== JSON.stringify(input) || !this.manualReviewResult || this.manualReviewResult.source === "error" || !this.manualReviewResult.positionSizingApproved)) throw new Error("本次下单参数尚未通过 AI 仓位审核，已阻止手动下单");
+    // AI 仓位审核为可选参考（reviewManualBuy），不强制、不拦手动下单。
     if (!Number.isInteger(input.leverage) || input.leverage < 1 || input.leverage > 100) throw new Error("杠杆必须是 1 到 100 的整数");
     if (!Number.isFinite(input.marginAmount) || input.marginAmount <= 0) throw new Error("保证金金额必须大于 0");
     await this.openPosition(this.latestCandle?.close ?? 0, `${direction === "short" ? "manual-short 开空" : "manual-buy 开多"} · ${input.leverage}x · ${input.marginAmount} USDT`, input.marginAmount, input.leverage, input.contracts, "gushi-ma", "manual", direction);
@@ -513,7 +514,7 @@ export class LiveTrader {
       if (!wantsEntry || !entryStrategyId || !entryEvaluation || !entryPick) return;
       const entrySignalName = entryPick.signal;
       const entrySide = entryPick.side;
-      // 全局设置守卫在 AI 审核之前：被拦截就不再浪费审核，原因写日志前端可见。
+      // 全局设置守卫把关入场；AI 审核不参与门控，只异步记录。
       const leverage = this.strategyParams[entryStrategyId]?.leverage ?? this.options.autoLeverage ?? 3;
       const balances = await this.client.getBalances();
       const freeQuote = balances.find((balance) => balance.asset === this.currentQuoteAsset)?.free ?? 0;
@@ -558,11 +559,11 @@ export class LiveTrader {
       );
       if (!guard.allowed) { this.notifyBlocked(`${entryStrategyId} 入场信号 ${entrySignalName}：${guard.reason}`); return; }
       if (guard.capped) logger.info(`策略入场保证金按设置上限缩量：${desiredMargin.toFixed(2)} → ${(guard.marginUsdt ?? 0).toFixed(2)} USDT`);
-      const review = await this.runAiReview(candle, entryEvaluation, true);
-      if (this.options.aiAdvisor?.enabled && !review?.allowEntry) {
-        logger.info(`AI 未放行 ${entryStrategyId} 本次策略入场`);
-        return;
-      }
+      // AI 只分析不拦单：入场条件成立直接下单；审核异步记录结论供复盘，
+      // 不阻塞、不否决（失败只记日志）。止损/全局开关/数学风控仍在前面把关。
+      void this.runAiReview(candle, entryEvaluation, true).catch((error) => {
+        logger.warn(`AI 审核记录失败（不影响下单）：${error instanceof Error ? error.message : String(error)}`);
+      });
       await this.openPosition(candle.close, `${entrySignalName} ${entrySide === "short" ? "开空" : "开多"}`, guard.marginUsdt, leverage, undefined, entryStrategyId, "strategy", entrySide);
     });
   }

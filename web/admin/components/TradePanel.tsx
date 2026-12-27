@@ -1,7 +1,7 @@
 /**
  * TradePanel —— 手动交易面板（OKX 专业终端式右侧下单栏 + 毛玻璃）。
  * 职责：收集策略、周期、杠杆、保证金与张数，
- * 先走 /api/trade-review 做 AI 仓位审核，审核通过后才允许 /api/trade 开多/开空；
+ * AI 仓位审核（/api/trade-review）为可选参考，只分析不拦单；确认后直接 /api/trade 开多/开空；
  * 平仓按持仓方向平多/平空。开仓与平仓都必须二次确认（真实资金防误触）。
  * 布局：由 OverviewPage 放在图表右侧；默认收起为窄条不遮挡图表，
  * 展开时占固定宽度、图表让位（不做浮层覆盖）。收起/展开只切渲染形态，
@@ -9,9 +9,9 @@
  * 协作：接口调用全部经 services/ApiClient；下单结果由后端状态推送（WS）回流展示，
  * 本组件不乐观更新持仓，避免与交易所真实状态不一致。
  *
- * 安全口径（与旧终端一致，不可放宽）：
- * - AI 审核改动了推荐参数时，必须让用户确认新参数后重新审核，不能直接下单；
- * - 任何参数变更都作废已通过的审核，防止「审 A 单、下 B 单」；
+ * 安全口径：
+ * - AI 审核可选，推荐参数回填后由用户确认；不审核也可直接下单（二次确认仍在）；
+ * - 参数变更作废审核结论展示，防止误读旧结论；
  * - 开多、平仓下单前都弹二次确认，确认文案带标的/保证金/杠杆；
  * - 本面板支持市价开多/开空与平仓，不提供限价；开空方向进 AI 审核指纹。
  * loading 口径：AI 仓位审核 scope=local，只在本面板内局部细线动画；
@@ -143,7 +143,7 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
       const patch: Partial<TradePanelState> = {
         reviewed: !changed && recommendation?.positionSizingApproved === true,
         reviewText: changed
-          ? "AI 已自动填入推荐参数，请确认参数后再次点击审核"
+          ? "AI 已自动填入推荐参数，请确认后下单（审核可选）"
           : recommendation?.summary ?? "AI 审核完成，可以确认下单",
       };
       if (recommendation?.recommendedMargin !== undefined) patch.marginAmount = String(recommendation.recommendedMargin);
@@ -157,7 +157,7 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
     }
   };
 
-  /** 确认开多/开空：仅审核通过后可点；二次确认带方向与关键参数，结果等 WS 推送确认。 */
+  /** 确认开多/开空：不要求 AI 审核通过；二次确认带方向与关键参数，结果等 WS 推送确认。 */
   private buy = async (): Promise<void> => {
     const { state } = this.props;
     const s = this.state;
@@ -294,9 +294,9 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
           {/* 局部 loading：AI 审核只在本面板内显示，不盖全屏挡图表。 */}
           {s.reviewing && <LocalLoading label="正在 AI 仓位审核…" />}
           <button type="button" className="btn trade-action" disabled={s.submitting || s.reviewing || Boolean(invalid)} onClick={() => void this.review()}>
-            {s.reviewing ? "审核中…" : s.submitting ? "处理中…" : "AI 仓位审核"}
+            {s.reviewing ? "审核中…" : s.submitting ? "处理中…" : "AI 仓位审核（可选）"}
           </button>
-          <button type="button" className={`btn ${s.direction === "short" ? "danger" : "success"} trade-action`} disabled={s.submitting || s.reviewing || !s.reviewed || Boolean(invalid)} onClick={() => void this.buy()}>
+          <button type="button" className={`btn ${s.direction === "short" ? "danger" : "success"} trade-action`} disabled={s.submitting || s.reviewing || Boolean(invalid)} onClick={() => void this.buy()}>
             确认{s.direction === "short" ? "开空" : "开多"}（真实资金）
           </button>
           <button type="button" className="btn danger trade-action trade-action-outline" disabled={s.submitting || s.reviewing} onClick={() => void this.sell()}>

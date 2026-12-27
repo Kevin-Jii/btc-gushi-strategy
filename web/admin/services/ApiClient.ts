@@ -4,9 +4,11 @@
  * 后端路径或错误格式变化时只改这一个文件。
  * 协作：App 创建单例并分发给各页面/面板；实时状态推送不在这里，走 DashboardSocket。
  * 约定：非 2xx 一律抛 Error，消息优先取后端返回的 error 字段，调用方负责提示用户。
- * loading 分级（scope）：切币种周期、回测、下单、策略增删改、设置保存、
- * 进化、重连、查币种、概率矩阵等 scope=global，慢请求全屏「正在加载中」
- * 防重复点击；AI 类（数学分析/聊天/审核/仓位审核/历史删改）scope=local，
+ * loading 分级（scope）：回测、下单、策略增删改、设置保存、进化、重连、
+ * 查币种、概率矩阵等 scope=global，慢请求全屏「正在加载中」防重复点击；
+ * 切币种/周期 scope=local-chart，只在图表卡片内局部 loading、旧图半透明保留，
+ * 页面其他区域可操作，防重复切换由 App 的 switching 锁保证；
+ * AI 类（数学分析/聊天/审核/仓位审核/历史删改）scope=local，
  * 不触发全屏，只由对应卡片在自身区域显示局部 loading 并禁用自身按钮，
  * 页面其他区域照常可看可操作。首屏快照、进化进度轮询、AI 历史分页
  * 不上报任何 loading。每个请求带超时，超时明示不无限转。
@@ -42,8 +44,8 @@ const LOADING_LABELS: Record<string, string> = {
   "/api/markov": "正在计算概率矩阵",
 };
 
-/** loading 层级：global=全屏覆盖防重复操作，local=只在发起卡片内局部显示。 */
-type LoadingScope = "global" | "local";
+/** loading 层级：global=全屏覆盖，local=发起卡片内，local-chart=图表卡片内。 */
+type LoadingScope = "global" | "local" | "local-chart";
 
 /**
  * 接口路径 → loading 层级；未登记默认 global（新接口宁可全屏也不漏防重复）。
@@ -51,6 +53,9 @@ type LoadingScope = "global" | "local";
  * 局部细线动画 + 卡片按钮禁用已足够防重复消耗配额。
  */
 const LOADING_SCOPES: Record<string, LoadingScope> = {
+  // 切币种/周期只盖图表卡片（App chartLoading），不全屏、不遮持仓与右侧栏。
+  "/api/symbol": "local-chart",
+  "/api/interval": "local-chart",
   "/api/trade-review": "local",
   "/api/ai-review": "local",
   "/api/ai-math-analysis": "local",
@@ -92,12 +97,12 @@ export class ApiClient {
 
   /**
    * 用户主动请求统一通道，按 scope 分级：
-   * local（AI 类）直接执行、不上报全局，局部态由发起卡片自己渲染；
+   * local/local-chart 直接执行、不上报全局，局部态由发起卡片/图表自己渲染；
    * global 上报 GlobalLoading（180ms 内完成不露面），失败把原因交给
    * loading 层留提示，同时原样抛给调用方处理。
    */
   private async withLoadingScope<T>(path: string, run: () => Promise<T>): Promise<T> {
-    if ((LOADING_SCOPES[path] ?? "global") === "local") return run();
+    if ((LOADING_SCOPES[path] ?? "global") !== "global") return run();
     const token = GlobalLoading.shared().begin(LOADING_LABELS[path] ?? "正在加载中");
     try {
       const result = await run();

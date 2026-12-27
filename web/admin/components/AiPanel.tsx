@@ -1,6 +1,6 @@
 /**
  * AiPanel —— AI 审核面板。
- * 职责：展示 AI 是否启用、决策模式与模型，最新审核结论（建议/规则状态/置信度/
+ * 职责：展示 AI 是否启用与模型（AI 只分析不拦单，入场成立直接下单），最新审核结论（建议/规则状态/置信度/
  * 摘要/证据/风险/失效条件）、历史审核与交易复盘，并可发起四类主动分析（/api/ai-review）。
  * 协作：数据来自 DashboardState.ai；发起分析后结果同样经 WS 推送回流，
  * 本组件只负责触发与展示，不本地伪造结论。
@@ -67,7 +67,7 @@ export class AiPanel extends Component<AiPanelProps, AiPanelState> {
         >
           <div className="row">
             <span className="badge">{ai.enabled ? "已启用" : "未启用"}</span>
-            <span className="badge">{ai.decisionMode === "veto" ? "否决模式" : "顾问模式"}</span>
+            <span className="badge">只分析不拦单</span>
             <span className="muted small">模型 {ai.model}</span>
           </div>
           <div className="row" style={{ marginTop: 14 }}>

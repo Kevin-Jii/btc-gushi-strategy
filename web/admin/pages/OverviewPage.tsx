@@ -21,6 +21,7 @@ import { PositionsTable } from "../components/PositionsTable.js";
 import { OrdersTable } from "../components/OrdersTable.js";
 import { ActivityList } from "../components/ActivityList.js";
 import { MathModelsPanel } from "../math-models/MathModelsPanel.js";
+import { LocalLoading } from "../components/LocalLoading.js";
 
 /** 右侧窄栏页签：持仓 / 订单 / 活动 / 数据模型 / 手动交易（手动交易在数据模型后面）。 */
 type RailTab = "positions" | "orders" | "activity" | "math-models" | "trade";
@@ -126,12 +127,11 @@ export class OverviewPage extends Component<OverviewPageProps, OverviewPageState
             >
               <MarketChart state={state} theme={theme} />
             </GlassCard>
+            {/* 切周期/币种局部 loading：只盖图表卡片，旧图半透明透出，
+                页面其他区域可操作；细线动画复用 LocalLoading 极简口径。 */}
             {chartLoading && (
-              <div className="chart-loading" role="status" aria-label="图表加载中">
-                <div className="chart-loading-inner">
-                  <div className="chart-loading-ring" />
-                  <span>加载中</span>
-                </div>
+              <div className="chart-loading">
+                <LocalLoading label="正在切换图表…" />
               </div>
             )}
             {!chartLoading && chartError && (
