@@ -11,6 +11,7 @@
  */
 import { Component } from "react";
 import type { ReactElement } from "react";
+import { MarketLoadingScene } from "./MarketLoadingScene.js";
 
 export interface ConnectionOverlayProps {
   /** 是否应显示；false 时若正在显示则先淡出再卸载。 */
@@ -144,13 +145,10 @@ export class ConnectionOverlay extends Component<ConnectionOverlayProps, Connect
         aria-modal="true"
         aria-label={title}
       >
-        <div className="connection-card glass">
-          {/* 全站唯一的 loading 动画：单环旋转 + 静态中心标识，纯 CSS keyframes。
-              不再叠加内环/轨道点/脉冲，避免看起来像两个加载动画。 */}
-          <div className="connection-orbit" aria-hidden="true">
-            <span className="orbit-ring" />
-            <span className="orbit-core">{isError ? "!" : "OKX"}</span>
-          </div>
+        {/* 极简终端风细线描绘场景（与全局 loading 同一封装），
+            错误态压暗；小字文案在其下方，无蜡烛阵列/大方块/logo 头像。 */}
+        <MarketLoadingScene dimmed={isError} />
+        <div className="connection-content">
           <h2 className="connection-title">{title}</h2>
           {!isError && <p className="connection-subtitle">正在建立行情与账户连接，请稍候…</p>}
           {isError && error && <p className="connection-error">{this.sanitize(error)}</p>}

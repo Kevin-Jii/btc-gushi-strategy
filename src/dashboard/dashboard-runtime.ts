@@ -27,6 +27,8 @@ import { StrategyInstanceStore } from "../persistence/strategy-instance-store.js
 import { ChartInterval } from "../exchange/interval.js";
 import { GlobalTradingSettingsModel, type GlobalTradingSettings } from "../control/global-trading-settings.js";
 import { GlobalSettingsStore } from "../persistence/global-settings-store.js";
+import { AiHistoryStore } from "../persistence/ai-history-store.js";
+import type { AiHistoryKind } from "../persistence/persistence-types.js";
 import { EvolutionService } from "../evolution/evolution-service.js";
 
 /**
@@ -84,6 +86,8 @@ export class DashboardRuntime {
   /** 全局策略控制设置（设置页开关）：启动加载、改动即时保存并下发执行引擎。 */
   private globalSettings: GlobalTradingSettings = GlobalTradingSettingsModel.defaults();
   private readonly settingsStore: GlobalSettingsStore;
+  /** AI 历史统一存储：审核/聊天/数学分析/复盘落库（PG 优先、无 PG 文件兜底）。 */
+  private readonly aiHistoryStore: AiHistoryStore;
   /** 进化实验室服务：GA 参数进化任务与挑战者包（人工晋升才生成实例，默认停用）。 */
   private readonly evolutionService: EvolutionService;
   /** 每日亏损停机已触发标记（按本地日期）：同一天只自动关一次自动开关，不反复打日志。 */
@@ -106,6 +110,7 @@ export class DashboardRuntime {
     this.repository = createPostgresRepository(process.env);
     this.instanceStore = new StrategyInstanceStore(this.repository);
     this.settingsStore = new GlobalSettingsStore(this.repository);
+    this.aiHistoryStore = new AiHistoryStore(this.repository);
     this.evolutionService = new EvolutionService(this.repository);
     this.trader = new LiveTrader(this.runtime.client, {
       config: this.runtime.config.strategy,
@@ -126,7 +131,11 @@ export class DashboardRuntime {
       getStrategyTradeReturns: (strategyId) => this.strategyTradeReturns(strategyId),
       // AI 交易审核带数学模型上下文：与数据模型 tab 同口径，只作风险证据。
       getAiMathContext: () => this.aiMathContext(),
-      onAiReview: (input, result) => { const inferredStrategyId = String(input.evaluation.signal.buy) === "MACD_KDJ_BUY" || String(input.evaluation.signal.sell) === "MACD_KDJ_EXIT" ? "macd-kdj-momentum" : String(input.evaluation.signal.buy) === "OU_BUY" || String(input.evaluation.signal.sell) === "OU_EXIT" ? "ou-mean-reversion" : String(input.evaluation.signal.buy) === "EMA_FRACTAL_LONG" || String(input.evaluation.signal.shortEntry) === "EMA_FRACTAL_SHORT" ? "ema-fractal" : "gushi-ma"; const strategyId = this.trader.getStatus().positionStrategyId ?? inferredStrategyId; return this.repository?.saveAiReview({ strategyId, strategyName: this.trader.strategyNames[strategyId], strategyVersion: "1.0.0", interval: this.runtime.client.interval ?? this.runtime.interval, input, result }); },
+      onAiReview: (input, result) => { const inferredStrategyId = String(input.evaluation.signal.buy) === "MACD_KDJ_BUY" || String(input.evaluation.signal.sell) === "MACD_KDJ_EXIT" ? "macd-kdj-momentum" : String(input.evaluation.signal.buy) === "OU_BUY" || String(input.evaluation.signal.sell) === "OU_EXIT" ? "ou-mean-reversion" : String(input.evaluation.signal.buy) === "EMA_FRACTAL_LONG" || String(input.evaluation.signal.shortEntry) === "EMA_FRACTAL_SHORT" ? "ema-fractal" : "gushi-ma"; const strategyId = this.trader.getStatus().positionStrategyId ?? inferredStrategyId; const interval = this.runtime.client.interval ?? this.runtime.interval;
+        return Promise.all([
+          this.repository?.saveAiReview({ strategyId, strategyName: this.trader.strategyNames[strategyId], strategyVersion: "1.0.0", interval, input, result }),
+          this.saveAiHistory({ kind: "review", createdAt: result.generatedAt, symbol: input.symbol, interval, title: `AI 审核 · ${this.trader.strategyNames[strategyId] ?? strategyId}`, prompt: input.tradeIntent ? "手动下单仓位审核" : "策略信号审核", summary: result.summary, conclusion: result.recommendation, confidence: result.confidence, model: result.model, payload: result }),
+        ]).then(() => undefined); },
     });
   }
 
@@ -207,11 +216,13 @@ export class DashboardRuntime {
       const [orders] = await Promise.all([this.repository.loadRecentOrders(100), this.refreshPerformance()]);
       this.orders = orders.map((order, index) => this.toDashboardOrder(order, index));
       this.outcomeReviews = await this.repository.loadTradeOutcomeReviews(20);
+      await this.restoreAiHistory();
       logger.info(`PostgreSQL 已连接，加载 ${orders.length} 条历史订单`);
     } else {
       logger.warn("PostgreSQL 持久化已通过 POSTGRES_ENABLED=false 关闭，策略实例与全局设置改存 data/ 目录 JSON 文件");
       await this.loadStrategyInstances();
       await this.loadGlobalSettings();
+      await this.restoreAiHistory();
     }
     this.repositoryInitialized = true;
   }
@@ -381,6 +392,47 @@ export class DashboardRuntime {
 
   public async getAiReviews(query: { limit?: number; strategyId?: string; symbol?: string }): Promise<PersistedAiReviewRecord[]> {
     return this.repository ? this.repository.loadAiReviews(query) : [];
+  }
+
+  /** AI 历史落库（失败只记日志不阻断审核/聊天/下单主流程，页面仍能看到当次结果）。 */
+  private async saveAiHistory(input: Parameters<AiHistoryStore["append"]>[0]): Promise<void> {
+    try { await this.aiHistoryStore.append(input); }
+    catch (error) { logger.warn(`AI 历史保存失败：${error instanceof Error ? error.message : String(error)}`); }
+  }
+
+  /** 启动恢复：旧 PG 审核/复盘回填统一表，并把最近数学分析恢复进状态推送（重启不丢）。 */
+  private async restoreAiHistory(): Promise<void> {
+    try {
+      await this.aiHistoryStore.migrateLegacy();
+      const { items } = await this.aiHistoryStore.list({ kind: "math", limit: 10 });
+      const analyses = items.map((item) => item.payload as AiMathAnalysis).filter((item) => item && typeof item.summary === "string");
+      if (analyses.length > 0) { this.aiMathAnalysis = analyses[0] ?? null; this.aiMathAnalysisHistory = analyses; }
+    } catch (error) { logger.warn(`AI 历史恢复失败：${error instanceof Error ? error.message : String(error)}`); }
+  }
+
+  /** 历史抽屉列表：分页 + 类型过滤，鉴权在服务器入口统一执行。 */
+  public async getAiHistory(query: { limit?: number; offset?: number; kind?: string }): Promise<{ items: unknown[]; total: number }> {
+    const kind = (["review", "chat", "math", "outcome"] as const).includes(query.kind as AiHistoryKind) ? (query.kind as AiHistoryKind) : undefined;
+    return this.aiHistoryStore.list({ ...(query.limit !== undefined ? { limit: query.limit } : {}), ...(query.offset !== undefined ? { offset: query.offset } : {}), ...(kind ? { kind } : {}) });
+  }
+
+  /** 历史详情：按 id 取全文，不存在抛中文错误。 */
+  public async getAiHistoryDetail(id: string): Promise<unknown> {
+    const record = id ? await this.aiHistoryStore.get(id) : null;
+    if (!record) throw new Error("AI 历史记录不存在或已被删除");
+    return record;
+  }
+
+  /** 删除单条历史（抽屉二次确认后调用）。 */
+  public async deleteAiHistory(body: string): Promise<{ deleted: boolean }> {
+    const parsed = JSON.parse(body) as { id?: unknown };
+    if (typeof parsed.id !== "string" || !parsed.id) throw new Error("缺少要删除的历史 id");
+    return { deleted: await this.aiHistoryStore.delete(parsed.id) };
+  }
+
+  /** 清空全部历史（抽屉二次确认后调用）。 */
+  public async clearAiHistory(): Promise<{ deleted: number }> {
+    return { deleted: await this.aiHistoryStore.clear() };
   }
 
   public async getTradeOutcomeReviews(query: { limit?: number; strategyId?: string }): Promise<import("../persistence/persistence-types.js").PersistedTradeOutcomeReview[]> {
@@ -1269,6 +1321,7 @@ export class DashboardRuntime {
       const analysis = await this.aiMathInFlight;
       this.aiMathAnalysis = analysis;
       this.aiMathAnalysisHistory = [analysis, ...this.aiMathAnalysisHistory].slice(0, 10);
+      await this.saveAiHistory({ kind: "math", createdAt: analysis.generatedAt, symbol: analysis.symbol, interval: analysis.interval, title: trigger === "scheduled" ? "AI 数学分析（定时）" : "AI 数学分析", prompt: "数学模型上下文分析（只分析不下单）", summary: analysis.summary, conclusion: analysis.summary, confidence: analysis.confidence, model: analysis.model, payload: analysis });
       this.addActivity({
         type: "ai",
         title: trigger === "scheduled" ? "AI 数学分析（定时）" : "AI 数学分析",
@@ -1306,6 +1359,7 @@ export class DashboardRuntime {
     if (typeof parsed.message !== "string" || parsed.message.trim().length === 0) throw new Error("请输入要询问 AI 的内容");
     const snapshot = this.state();
     const answer = await this.aiAdvisor.chat(parsed.message.trim(), { symbol: snapshot.symbol, latestPrice: snapshot.market.latestPrice, position: snapshot.position, orders: snapshot.orders.slice(0, 20), account: { quoteAsset: snapshot.account.quoteAsset, quoteFree: snapshot.account.quoteFree, estimatedEquity: snapshot.account.estimatedEquity }, mathContext: this.aiMathContext() });
+    await this.saveAiHistory({ kind: "chat", symbol: snapshot.symbol, interval: snapshot.interval, title: "AI 提问", prompt: parsed.message.trim(), summary: answer.slice(0, 200), conclusion: "", model: this.aiAdvisor.modelName, payload: { question: parsed.message.trim(), answer } });
     return { answer };
   }
 
@@ -1442,6 +1496,7 @@ export class DashboardRuntime {
     const persistedReview = { id: 0, strategyId: action.strategyId, symbol: this.trader.symbol, interval: order.interval, entryOrderId: entry.exchangeOrderId, exitOrderId: action.exchangeOrderId, entryPrice: entry.price, exitPrice: action.price, quantity: action.quantity, realizedProfit: action.realizedProfit, realizedProfitPercent: action.realizedProfitPercent ?? 0, review };
     this.outcomeReviews = [persistedReview, ...this.outcomeReviews].slice(0, 20);
     if (this.repository) await this.repository.saveTradeOutcomeReview(persistedReview);
+    await this.saveAiHistory({ kind: "outcome", createdAt: review.reviewedAt, symbol: this.trader.symbol, interval: order.interval, title: "AI 交易复盘", prompt: "平仓后自动复盘", summary: review.summary, conclusion: review.outcome, confidence: review.confidence, payload: review });
     this.addActivity({ type: "ai", title: `AI 交易复盘 ${review.outcome}`, detail: review.summary });
   }
 

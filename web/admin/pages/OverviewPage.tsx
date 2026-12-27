@@ -1,10 +1,11 @@
 /**
- * OverviewPage —— 总览页（首页）。
- * 职责：以 K 线图表为主展示（顶部数据统计条已撤下，StatCard 组件保留）；
- * 连接状态在 navbar 已有，不在此重复。
- * 手动交易面板接回图表右侧（OKX 式下单栏）：默认收起为窄条不遮挡图表，
- * 展开时占固定宽度、图表让位，不做浮层覆盖；展开偏好存 localStorage，
- * 首次进入（无偏好）默认收起。
+ * OverviewPage —— 总览页（首页），OKX 终端风布局。
+ * 职责：图表占满左侧主体全高；右侧窄栏（约 340px）顶部页签
+ * 持仓 / 订单 / 活动 / 数据模型 / 手动交易（手动交易在数据模型后面，最后），
+ * 页签下内容区单滚动条。窄栏可收起成图标条，收起时图表吃满宽度。
+ * 撤掉上一版悬浮按钮与底部浮层（用户反馈太丑）。
+ * 窄栏开关与当前页签存 localStorage，刷新后恢复；首次进入默认展开持仓。
+ * 面板常驻挂载只是隐藏，手动交易表单输入不因收起/切页签丢失。
  * 周期/币种切换期间图表卡片局部 loading，失败局部提示并保留旧图。
  * 协作：由 App 按导航状态渲染并传入 ApiClient；数据全部来自 DashboardState，
  * 本页不自行请求（下单请求由 TradePanel 经 ApiClient 发出）。
@@ -21,21 +22,40 @@ import { OrdersTable } from "../components/OrdersTable.js";
 import { ActivityList } from "../components/ActivityList.js";
 import { MathModelsPanel } from "../math-models/MathModelsPanel.js";
 
-/** 底部页签标识：持仓 / 订单 / 活动 / 数据模型（OKX 式页签区）。 */
-type BottomTab = "positions" | "orders" | "activity" | "math-models";
+/** 右侧窄栏页签：持仓 / 订单 / 活动 / 数据模型 / 手动交易（手动交易在数据模型后面）。 */
+type RailTab = "positions" | "orders" | "activity" | "math-models" | "trade";
+
+const RAIL_TABS: Array<[RailTab, string, string]> = [
+  ["positions", "持仓", "仓"],
+  ["orders", "订单", "单"],
+  ["activity", "活动", "活"],
+  ["math-models", "数据模型", "模"],
+  ["trade", "手动交易", "交"],
+];
 
 // 与后端 ChartInterval 白名单一致（含 1m；OKX 无 1Y bar 故不提供 1y）。
 const INTERVALS = ["1m", "5m", "15m", "1h", "1d", "1w", "1M"];
 
-/** 交易面板展开偏好键：只存展开/收起，不涉及任何交易数据。 */
-const TRADE_PANEL_STORAGE_KEY = "overview-trade-panel-open";
+/** 窄栏偏好键：只存开关与页签，不涉及任何交易数据。 */
+const RAIL_OPEN_KEY = "overview-rail-open";
+const RAIL_TAB_KEY = "overview-rail-tab";
 
-/** 初始展开状态：无偏好或读取失败一律默认收起，保证首屏图表不被遮挡。 */
-function initialTradePanelOpen(): boolean {
+/** 初始开关：无偏好默认展开（终端风右侧栏常驻），读取失败同样展开。 */
+function initialRailOpen(): boolean {
   try {
-    return window.localStorage.getItem(TRADE_PANEL_STORAGE_KEY) === "1";
+    return window.localStorage.getItem(RAIL_OPEN_KEY) !== "0";
   } catch {
-    return false;
+    return true;
+  }
+}
+
+/** 初始页签：只接受白名单值，旧存档/脏值回落持仓。 */
+function initialRailTab(): RailTab {
+  try {
+    const saved = window.localStorage.getItem(RAIL_TAB_KEY);
+    return RAIL_TABS.some(([tab]) => tab === saved) ? (saved as RailTab) : "positions";
+  } catch {
+    return "positions";
   }
 }
 
@@ -43,44 +63,49 @@ interface OverviewPageProps {
   state: DashboardState;
   api: ApiClient;
   theme: "light" | "dark";
-  /** 周期/币种切换中：图表卡片局部 loading。 */
   chartLoading: boolean;
-  /** 切换失败原因：图表卡片局部提示，旧图保留。 */
   chartError: string | null;
   onChartErrorDismiss: () => void;
   onIntervalChange: (interval: string) => void;
 }
 
 interface OverviewPageState {
-  bottomTab: BottomTab;
-  /** 手动交易面板是否展开；默认收起，切换时持久化偏好。 */
-  tradePanelOpen: boolean;
+  railTab: RailTab;
+  railOpen: boolean;
 }
 
 export class OverviewPage extends Component<OverviewPageProps, OverviewPageState> {
-  public state: OverviewPageState = { bottomTab: "positions", tradePanelOpen: initialTradePanelOpen() };
+  public state: OverviewPageState = { railTab: initialRailTab(), railOpen: initialRailOpen() };
 
-  /** 展开/收起交易面板并记住偏好；localStorage 不可用时只影响本次会话。 */
-  private toggleTradePanel = (): void => {
-    const next = !this.state.tradePanelOpen;
-    this.setState({ tradePanelOpen: next });
+  /** 展开/收起右侧窄栏并记住偏好；收起成图标条，图表吃满宽度。 */
+  private setRailOpen = (open: boolean): void => {
+    this.setState({ railOpen: open });
     try {
-      window.localStorage.setItem(TRADE_PANEL_STORAGE_KEY, next ? "1" : "0");
+      window.localStorage.setItem(RAIL_OPEN_KEY, open ? "1" : "0");
     } catch {
-      // 隐私模式等场景写不进偏好不影响功能，下次进入仍默认收起。
+      // 隐私模式等场景写不进偏好不影响功能。
+    }
+  };
+
+  /** 切换页签并记住偏好；收起态点图标同时展开到该页签。 */
+  private selectRailTab = (tab: RailTab): void => {
+    this.setState({ railTab: tab, railOpen: true });
+    try {
+      window.localStorage.setItem(RAIL_TAB_KEY, tab);
+      window.localStorage.setItem(RAIL_OPEN_KEY, "1");
+    } catch {
+      // 同上，写不进偏好不影响本次切换。
     }
   };
 
   public render(): ReactElement {
     const { state, api, theme, chartLoading, chartError, onChartErrorDismiss, onIntervalChange } = this.props;
+    const { railOpen, railTab } = this.state;
     return (
-      <div className="grid overview">
-        {/* 顶部统计条（预估权益/未实现盈亏/当前信号/连接状态）已撤下，
-            本页以图表为主，释放的高度由图表行吃掉撑满 */}
-        {/* 图表 + 右侧手动交易栏：面板收起时图表近全宽，展开时图表让位不被覆盖。
-            类名避开 UnoCSS 旧 shortcut chart-stage（深色底+pr-12+最小高度，
-            会造成右侧/底部黑块并截断图表右轴），用 chart-stage-wrap */}
-        <div className="overview-main">
+      <div className="overview-terminal">
+        {/* 左侧图表主体：全高吃满，右侧窄栏收起时宽度也吃满。
+            类名避开 UnoCSS 旧 shortcut chart-stage，用 chart-stage-wrap */}
+        <div className="overview-chart-col">
           <div className="chart-stage-wrap">
             <GlassCard
               title={`${state.symbol} · ${state.interval}`}
@@ -116,31 +141,72 @@ export class OverviewPage extends Component<OverviewPageProps, OverviewPageState
               </div>
             )}
           </div>
-          <TradePanel
-            state={state}
-            api={api}
-            collapsed={!this.state.tradePanelOpen}
-            onToggleCollapsed={this.toggleTradePanel}
-          />
         </div>
-        {/* 底部页签区：持仓/订单/活动/数据模型同屏切换，不必跳页 */}
-        <GlassCard className="bottom-tabs">
-          <div className="tabs">
-            {([["positions", "持仓"], ["orders", "订单"], ["activity", "活动"], ["math-models", "数据模型"]] as Array<[BottomTab, string]>).map(([tab, label]) => (
-              <button
-                key={tab}
-                className={`tab ${this.state.bottomTab === tab ? "active" : ""}`}
-                onClick={() => this.setState({ bottomTab: tab })}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          {this.state.bottomTab === "positions" && <PositionsTable state={state} />}
-          {this.state.bottomTab === "orders" && <OrdersTable state={state} limit={20} />}
-          {this.state.bottomTab === "activity" && <ActivityList state={state} limit={30} />}
-          {this.state.bottomTab === "math-models" && <MathModelsPanel state={state} api={api} />}
-        </GlassCard>
+
+        {/* 右侧窄栏：OKX 终端风，1px 分隔线贴边；展开约 340px，
+            收起成 44px 图标条。顶部页签手动交易最后，内容区单滚动条。 */}
+        <aside
+          className={`overview-rail${railOpen ? "" : " is-collapsed"}`}
+          aria-label="持仓订单活动数据模型与手动交易"
+        >
+          {railOpen ? (
+            <>
+              <div className="overview-rail-head">
+                <div className="overview-rail-tabs" role="tablist">
+                  {RAIL_TABS.map(([tab, label]) => (
+                    <button
+                      key={tab}
+                      type="button"
+                      role="tab"
+                      aria-selected={railTab === tab}
+                      className={`overview-rail-tab${railTab === tab ? " active" : ""}`}
+                      onClick={() => this.selectRailTab(tab)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="overview-rail-collapse"
+                  aria-label="收起右侧栏，图表全宽"
+                  title="收起右侧栏，图表全宽"
+                  onClick={() => this.setRailOpen(false)}
+                >
+                  ›
+                </button>
+              </div>
+              <div className="overview-rail-body">
+                {railTab === "positions" && <PositionsTable state={state} />}
+                {railTab === "orders" && <OrdersTable state={state} limit={20} />}
+                {railTab === "activity" && <ActivityList state={state} limit={30} />}
+                {railTab === "math-models" && <MathModelsPanel state={state} api={api} />}
+                {/* 手动交易常驻挂载：不在该页签时隐藏，表单与审核状态不丢；
+                    collapsed 恒 false 展示完整表单，收起走窄栏收起按钮。 */}
+                <div className={railTab === "trade" ? "overview-rail-trade" : "overview-rail-trade is-hidden"}>
+                  <TradePanel state={state} api={api} collapsed={false} onToggleCollapsed={() => this.setRailOpen(false)} />
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="overview-rail-icons" role="tablist" aria-label="展开右侧栏">
+              {RAIL_TABS.map(([tab, label, glyph]) => (
+                <button
+                  key={tab}
+                  type="button"
+                  role="tab"
+                  aria-selected={railTab === tab}
+                  aria-label={`展开${label}`}
+                  title={label}
+                  className={`overview-rail-icon${railTab === tab ? " active" : ""}`}
+                  onClick={() => this.selectRailTab(tab)}
+                >
+                  {glyph}
+                </button>
+              ))}
+            </div>
+          )}
+        </aside>
       </div>
     );
   }

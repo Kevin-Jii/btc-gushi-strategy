@@ -44,6 +44,15 @@ export class DashboardRoutes {
     } },
     // AI 数学分析一键触发：数学模型上下文 -> 结构化五段分析，只分析不下单。
     "/api/ai-math-analysis": { method: "POST", handler: async (_request, response) => { DashboardHttp.json(response, 200, await runtime.analyzeMathWithAi("manual")); } },
+    // AI 历史抽屉：列表分页/详情/删除单条/清空，鉴权与同源检查在入口统一执行。
+    "/api/ai-history": { method: "GET", errorStatus: 500, handler: async (_request, response, requestUrl) => {
+      DashboardHttp.json(response, 200, await runtime.getAiHistory({ limit: Number(requestUrl.searchParams.get("limit") ?? "20"), offset: Number(requestUrl.searchParams.get("offset") ?? "0"), ...(requestUrl.searchParams.get("kind") ? { kind: requestUrl.searchParams.get("kind")! } : {}) }));
+    } },
+    "/api/ai-history/detail": { method: "GET", errorStatus: 404, handler: async (_request, response, requestUrl) => {
+      DashboardHttp.json(response, 200, await runtime.getAiHistoryDetail(requestUrl.searchParams.get("id") ?? ""));
+    } },
+    "/api/ai-history/delete": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.deleteAiHistory(await DashboardHttp.readBody(request))); } },
+    "/api/ai-history/clear": { method: "POST", errorStatus: 400, handler: async (_request, response) => { DashboardHttp.json(response, 200, await runtime.clearAiHistory()); } },
     "/api/ai-review": { method: "POST", handler: async (_request, response) => { await runtime.reviewLatest(); DashboardHttp.json(response, 200, runtime.state()); } },
     // 全局设置：局部更新合并校验后持久化并即时下发执行引擎，返回最新状态。
     "/api/settings": { method: "POST", errorStatus: 400, handler: async (request, response) => { DashboardHttp.json(response, 200, await runtime.updateGlobalSettings(await DashboardHttp.readBody(request))); } },

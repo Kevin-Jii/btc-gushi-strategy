@@ -3,7 +3,8 @@
  * 职责：只放功能项——左：最新价/涨跌/高低量；
  * 右：连接状态、交易对切换（币种筛选）、更新时间、深浅主题切换。
  * 实盘标识 navbar 不再展示（左下角侧栏底部已有，避免重复）。
- * 品牌图标/标题/副标题已按用户要求删除。交易对切换走后端 /api/symbol，由 App 执行后回填。
+ * 不放 logo 头像与标题文字，左侧直接是行情条（用户明确要求）。
+ * 交易对切换走后端 /api/symbol，由 App 执行后回填。
  * 协作：由 layout/AdminLayout 渲染；数据来自 App 持有的 DashboardState。
  */
 import { Component } from "react";

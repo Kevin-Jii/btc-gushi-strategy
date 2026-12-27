@@ -14,12 +14,17 @@
  * - 任何参数变更都作废已通过的审核，防止「审 A 单、下 B 单」；
  * - 开多、平仓下单前都弹二次确认，确认文案带标的/保证金/杠杆；
  * - 本面板支持市价开多/开空与平仓，不提供限价；开空方向进 AI 审核指纹。
+ * loading 口径：AI 仓位审核 scope=local，只在本面板内局部细线动画；
+ * 真下单/平仓 scope=global 仍全屏防重复提交（真实资金）。
+ * 紧凑口径（用户要求）：不显示说明/辅助小字，只保留标签、金额、按钮与风险确认；
+ * 审核状态条只在参数无效、已有审核结果或已通过时出现，默认不占位。
  */
 import { Component } from "react";
 import type { ReactElement } from "react";
 import type { DashboardState } from "../../../src/dashboard/dashboard-types.js";
 import { ApiClient } from "../services/ApiClient.js";
 import type { TradePayload } from "../services/ApiClient.js";
+import { LocalLoading } from "./LocalLoading.js";
 
 interface TradePanelProps {
   state: DashboardState;
@@ -40,7 +45,12 @@ interface TradePanelState {
   /** AI 审核是否已通过且参数未被改动；参数一改就作废，必须重新审核。 */
   reviewed: boolean;
   reviewText: string;
+  /** AI 仓位审核进行中（局部 loading）；与下单 submitting 分开，避免审核也全屏。 */
+  reviewing: boolean;
+  /** 下单/平仓提交中（全局全屏 loading，真实资金防重复）。 */
   submitting: boolean;
+  /** 最近点选的保证金快捷比例；手改保证金后清空，选中态不冒充当前金额来源。 */
+  selectedPercent: number | null;
 }
 
 // 手动交易走葛氏策略，只支持 1h 以上周期；图表可切 1m/5m/15m 看盘，不影响此处选项。
@@ -62,7 +72,9 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
       contracts: "",
       reviewed: false,
       reviewText: "",
+      reviewing: false,
       submitting: false,
+      selectedPercent: null,
     };
   }
 
@@ -81,7 +93,10 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
 
   /** 参数变更统一入口：任何参数变化都作废已通过的审核，防止“审 A 单、下 B 单”。 */
   private updateField(field: keyof TradePanelState, value: string): void {
-    this.setState({ [field]: value, reviewed: false } as Pick<TradePanelState, keyof TradePanelState>);
+    // 手改保证金后快捷比例选中态作废；fillMarginPercent 走专用入口保留选中。
+    const patch = { [field]: value, reviewed: false } as Partial<TradePanelState>;
+    if (field === "marginAmount") patch.selectedPercent = null;
+    this.setState(patch as Pick<TradePanelState, keyof TradePanelState>);
   }
 
   /** 前端可判定的参数问题；后端仍是最终校验方，这里只拦明显无效输入。 */
@@ -101,7 +116,7 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
   private fillMarginPercent(percent: number): void {
     const free = this.props.state.account.quoteFree;
     if (!(free > 0)) return;
-    this.updateField("marginAmount", ((free * percent) / 100).toFixed(2));
+    this.setState({ marginAmount: ((free * percent) / 100).toFixed(2), reviewed: false, selectedPercent: percent });
   }
 
   /**
@@ -114,7 +129,7 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
       this.setState({ reviewed: false, reviewText: invalid });
       return;
     }
-    this.setState({ submitting: true, reviewText: "" });
+    this.setState({ reviewing: true, reviewText: "" });
     try {
       const body = await this.props.api.tradeReview(this.payload());
       const recommendation = body.ai?.latest ?? null;
@@ -138,7 +153,7 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
     } catch (error) {
       this.setState({ reviewed: false, reviewText: error instanceof Error ? error.message : "AI 仓位审核失败" });
     } finally {
-      this.setState({ submitting: false });
+      this.setState({ reviewing: false });
     }
   };
 
@@ -201,7 +216,7 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
         {/* 头部：标题 + 实盘标识 + 收起按钮，与 navbar/侧栏同一玻璃层级 */}
         <div className="trade-head">
           <span className="trade-title">手动交易</span>
-          <span className="badge live">实盘 · 真实资金</span>
+          <span className="badge live">实盘</span>
           <button type="button" className="trade-collapse-btn" onClick={onToggleCollapsed} aria-expanded={true} title="收起面板，图表全宽" aria-label="收起手动交易面板">›</button>
         </div>
         {/* 标的行：当前标的与最新价，数字等宽右对齐（OKX 式） */}
@@ -221,9 +236,10 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
         <div className="trade-form">
           <div className="field">
             <label>开仓方向</label>
-            <div className="segmented" role="group" aria-label="开仓方向">
-              <button type="button" className={s.direction === "long" ? "active" : ""} onClick={() => this.updateField("direction", "long")}>开多</button>
-              <button type="button" className={s.direction === "short" ? "active" : ""} onClick={() => this.updateField("direction", "short")}>开空</button>
+            {/* 方向选中态强对比：开多绿底白字、开空红底白字，未选灰底灰字，一眼分清防误单 */}
+            <div className="segmented trade-direction" role="group" aria-label="开仓方向">
+              <button type="button" aria-pressed={s.direction === "long"} className={`is-long${s.direction === "long" ? " active" : ""}`} onClick={() => this.updateField("direction", "long")}>开多</button>
+              <button type="button" aria-pressed={s.direction === "short"} className={`is-short${s.direction === "short" ? " active" : ""}`} onClick={() => this.updateField("direction", "short")}>开空</button>
             </div>
           </div>
           <div className="field">
@@ -254,7 +270,7 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
             <input className="input trade-num-input" inputMode="decimal" value={s.marginAmount} onChange={(e) => this.updateField("marginAmount", e.target.value)} />
             <div className="trade-percent-row" role="group" aria-label="保证金快捷比例">
               {MARGIN_PERCENTS.map((percent) => (
-                <button key={percent} type="button" disabled={s.submitting || !(state.account.quoteFree > 0)} onClick={() => this.fillMarginPercent(percent)}>
+                <button key={percent} type="button" aria-pressed={s.selectedPercent === percent} className={s.selectedPercent === percent ? "active" : ""} disabled={s.submitting || s.reviewing || !(state.account.quoteFree > 0)} onClick={() => this.fillMarginPercent(percent)}>
                   {percent}%
                 </button>
               ))}
@@ -262,29 +278,30 @@ export class TradePanel extends Component<TradePanelProps, TradePanelState> {
           </div>
           <div className="field">
             <label>张数（可选）</label>
-            <input className="input trade-num-input" inputMode="decimal" value={s.contracts} onChange={(e) => this.updateField("contracts", e.target.value)} placeholder="留空按保证金换算" />
+            <input className="input trade-num-input" inputMode="decimal" value={s.contracts} onChange={(e) => this.updateField("contracts", e.target.value)} />
           </div>
           {/* 名义价值预览：保证金×杠杆，只做展示，实际成交以交易所为准 */}
           <div className="trade-account-row">
             <span>名义价值约</span>
             <span>{Number.isFinite(notional) && notional > 0 ? `${notional.toFixed(2)} ${state.account.quoteAsset}` : "--"}</span>
           </div>
-          {/* 审核状态条：未审核/已通过/参数无效一眼可见，颜色只表语义 */}
-          <div className={`trade-review-strip${s.reviewed ? " is-approved" : ""}${invalid ? " is-invalid" : ""}`} role="status">
-            {invalid ?? (s.reviewText || (s.reviewed ? `AI 审核已通过，可确认${s.direction === "short" ? "开空" : "开多"}` : "开仓前须先通过 AI 仓位审核；改方向/参数后须重新审核"))}
-          </div>
-          <button type="button" className="btn trade-action" disabled={s.submitting || Boolean(invalid)} onClick={() => void this.review()}>
-            {s.submitting ? "处理中…" : "AI 仓位审核"}
+          {/* 审核状态条：只在参数无效/已有结果/已通过时显示，默认不占位、不写辅助说明 */}
+          {(invalid || s.reviewText || s.reviewed) && (
+            <div className={`trade-review-strip${s.reviewed ? " is-approved" : ""}${invalid ? " is-invalid" : ""}`} role="status">
+              {invalid ?? (s.reviewText || `AI 审核已通过，可确认${s.direction === "short" ? "开空" : "开多"}`)}
+            </div>
+          )}
+          {/* 局部 loading：AI 审核只在本面板内显示，不盖全屏挡图表。 */}
+          {s.reviewing && <LocalLoading label="正在 AI 仓位审核…" />}
+          <button type="button" className="btn trade-action" disabled={s.submitting || s.reviewing || Boolean(invalid)} onClick={() => void this.review()}>
+            {s.reviewing ? "审核中…" : s.submitting ? "处理中…" : "AI 仓位审核"}
           </button>
-          <button type="button" className={`btn ${s.direction === "short" ? "danger" : "success"} trade-action`} disabled={s.submitting || !s.reviewed || Boolean(invalid)} onClick={() => void this.buy()}>
+          <button type="button" className={`btn ${s.direction === "short" ? "danger" : "success"} trade-action`} disabled={s.submitting || s.reviewing || !s.reviewed || Boolean(invalid)} onClick={() => void this.buy()}>
             确认{s.direction === "short" ? "开空" : "开多"}（真实资金）
           </button>
-          <button type="button" className="btn danger trade-action trade-action-outline" disabled={s.submitting} onClick={() => void this.sell()}>
+          <button type="button" className="btn danger trade-action trade-action-outline" disabled={s.submitting || s.reviewing} onClick={() => void this.sell()}>
             平仓（平多/平空）
           </button>
-          <div className="small muted trade-footnote">
-            市价下单，下单即真实成交；结果以持仓与活动推送为准，本面板不乐观更新。
-          </div>
         </div>
       </aside>
     );

@@ -6,7 +6,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool, type PoolConfig } from "pg";
-import type { AiReviewQuery, PersistedAiReview, PersistedAiReviewRecord, PersistedOrder, PersistedTradeOutcomeReview, OrderQuery, StrategyMonitorSnapshot, StrategyPerformance, TradingPersistence } from "./persistence-types.js";
+import type { AiHistoryQuery, AiHistoryRecord, AiReviewQuery, PersistedAiReview, PersistedAiReviewRecord, PersistedOrder, PersistedTradeOutcomeReview, OrderQuery, StrategyMonitorSnapshot, StrategyPerformance, TradingPersistence } from "./persistence-types.js";
 import { StrategyInstanceModel, type StrategyInstance } from "../strategies/strategy-instance.js";
 
 
@@ -139,6 +139,48 @@ export class PostgresRepository implements TradingPersistence {
       result: { generatedAt: new Date(row.generated_at).getTime(), recommendation: row.recommendation, confidence: PostgresRepository.finiteNumber(row.confidence), ruleStatus: row.rule_status, positionSizingApproved: true, allowEntry: Boolean(row.allow_entry), model: String(row.model), source: row.source, summary: String(row.summary), evidence: row.evidence, risks: row.risks, invalidation: String(row.invalidation) },
       generatedAt: new Date(row.generated_at).getTime(),
     }));
+  }
+
+  /** 保存一条 AI 历史（id 冲突忽略，旧表回填可重复执行不重复）。 */
+  public async saveAiHistory(record: AiHistoryRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO ai_history (id,kind,symbol,candle_interval,title,prompt,summary,conclusion,confidence,model,payload,created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12) ON CONFLICT (id) DO NOTHING`,
+      [record.id, record.kind, record.symbol, record.interval, record.title, record.prompt, record.summary, record.conclusion, record.confidence, record.model, JSON.stringify(record.payload ?? {}), new Date(record.createdAt)],
+    );
+  }
+
+  /** AI 历史分页列表（新到旧），返回本页与总数供抽屉滚动加载。 */
+  public async loadAiHistory(query: AiHistoryQuery = {}): Promise<{ items: AiHistoryRecord[]; total: number }> {
+    const limit = Math.max(1, Math.min(Math.floor(query.limit ?? 20), 100));
+    const offset = Math.max(0, Math.floor(query.offset ?? 0));
+    const values: unknown[] = []; const where = query.kind ? "WHERE kind = $1" : "";
+    if (query.kind) values.push(query.kind);
+    const count = await this.pool.query(`SELECT COUNT(*)::int AS total FROM ai_history ${where}`, values);
+    const result = await this.pool.query(`SELECT * FROM ai_history ${where} ORDER BY created_at DESC, id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`, [...values, limit, offset]);
+    return { items: result.rows.map((row) => PostgresRepository.toAiHistory(row)), total: Number(count.rows[0]?.total ?? 0) };
+  }
+
+  /** AI 历史详情：按 id 取一条，不存在返回 null。 */
+  public async loadAiHistoryById(id: string): Promise<AiHistoryRecord | null> {
+    const result = await this.pool.query(`SELECT * FROM ai_history WHERE id = $1`, [id]);
+    return result.rows[0] ? PostgresRepository.toAiHistory(result.rows[0]) : null;
+  }
+
+  /** 删除单条 AI 历史，返回是否删到。 */
+  public async deleteAiHistory(id: string): Promise<boolean> {
+    const result = await this.pool.query(`DELETE FROM ai_history WHERE id = $1`, [id]);
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  /** 清空全部 AI 历史（抽屉二次确认后调用），返回删除条数。 */
+  public async clearAiHistory(): Promise<number> {
+    const result = await this.pool.query(`DELETE FROM ai_history`);
+    return result.rowCount ?? 0;
+  }
+
+  private static toAiHistory(row: Record<string, unknown>): AiHistoryRecord {
+    return { id: String(row.id), kind: row.kind as AiHistoryRecord["kind"], createdAt: new Date(row.created_at as string).getTime(), symbol: String(row.symbol ?? ""), interval: String(row.candle_interval ?? ""), title: String(row.title ?? ""), prompt: String(row.prompt ?? ""), summary: String(row.summary ?? ""), conclusion: String(row.conclusion ?? ""), confidence: row.confidence === null || row.confidence === undefined ? null : PostgresRepository.finiteNumber(row.confidence as string), model: String(row.model ?? ""), payload: row.payload ?? {} };
   }
 
   public async loadStrategyPerformance(strategyId?: string): Promise<StrategyPerformance[]> {

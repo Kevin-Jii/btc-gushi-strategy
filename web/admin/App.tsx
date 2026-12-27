@@ -26,6 +26,7 @@ import { ActivityPage } from "./pages/ActivityPage.js";
 import { SettingsPage } from "./pages/SettingsPage.js";
 import { MarkovPage } from "./math-models/MarkovPage.js";
 import { ConnectionOverlay } from "./components/ConnectionOverlay.js";
+import { GlobalLoadingOverlay } from "./components/GlobalLoadingOverlay.js";
 
 /** 后端未连通时的空状态：字段与 DashboardState 一一对应，页面据此显示“--/暂无”。 */
 const EMPTY_STATE: DashboardState = {
@@ -338,6 +339,7 @@ export class App extends Component<Record<string, never>, AppState> {
     const { dashboard, page, theme, socketStatus, switching } = this.state;
     const overlay = this.connectionOverlayState();
     return (
+      <>
       <AdminLayout
         page={page} state={dashboard} socketStatus={socketStatus} theme={theme} switching={switching}
         onNavigate={this.handleNavigate}
@@ -349,6 +351,9 @@ export class App extends Component<Record<string, never>, AppState> {
       >
         {this.renderPage()}
       </AdminLayout>
+      {/* 日常接口全屏 loading：与连接覆盖层分工，连接层 z-index 更高优先 */}
+      <GlobalLoadingOverlay />
+      </>
     );
   }
 }

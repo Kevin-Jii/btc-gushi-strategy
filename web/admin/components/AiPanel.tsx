@@ -4,6 +4,8 @@
  * 摘要/证据/风险/失效条件）、历史审核与交易复盘，并可发起四类主动分析（/api/ai-review）。
  * 协作：数据来自 DashboardState.ai；发起分析后结果同样经 WS 推送回流，
  * 本组件只负责触发与展示，不本地伪造结论。
+ * loading 口径：AI 审核是 scope=local，只在「AI 审核状态」卡片内
+ * 局部细线动画、不触发全屏，按钮禁用防重复消耗配额。
  */
 import { Component } from "react";
 import type { ReactElement } from "react";
@@ -12,6 +14,7 @@ import { ApiClient } from "../services/ApiClient.js";
 import { FormatService } from "../services/FormatService.js";
 import { GlassCard } from "./GlassCard.js";
 import { AiMathAnalysisCard } from "../math-models/AiMathAnalysisCard.js";
+import { LocalLoading } from "./LocalLoading.js";
 
 /** 主动分析类型，与后端 /api/ai-review 的 analysisType 取值一一对应。 */
 const ANALYSIS_OPTIONS = [
@@ -24,6 +27,8 @@ const ANALYSIS_OPTIONS = [
 interface AiPanelProps {
   state: DashboardState;
   api: ApiClient;
+  /** 打开 AI 历史记录抽屉；按钮放在「AI 审核状态」卡片标题行右侧。 */
+  onOpenHistory?: () => void;
 }
 
 interface AiPanelState {
@@ -50,7 +55,16 @@ export class AiPanel extends Component<AiPanelProps, AiPanelState> {
     const latest = ai.latest;
     return (
       <div className="grid">
-        <GlassCard title="AI 审核状态">
+        <GlassCard
+          title="AI 审核状态"
+          actions={
+            this.props.onOpenHistory ? (
+              <button className="btn" onClick={this.props.onOpenHistory}>
+                历史记录
+              </button>
+            ) : undefined
+          }
+        >
           <div className="row">
             <span className="badge">{ai.enabled ? "已启用" : "未启用"}</span>
             <span className="badge">{ai.decisionMode === "veto" ? "否决模式" : "顾问模式"}</span>
@@ -67,6 +81,8 @@ export class AiPanel extends Component<AiPanelProps, AiPanelState> {
               </button>
             ))}
           </div>
+          {/* 局部 loading：审核期间只在本卡片内显示，不盖全屏。 */}
+          {this.state.runningType !== null && <LocalLoading label="正在 AI 审核…" />}
         </GlassCard>
 
         <AiMathAnalysisCard state={this.props.state} api={this.props.api} />

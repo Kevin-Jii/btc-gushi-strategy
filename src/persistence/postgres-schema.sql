@@ -150,3 +150,22 @@ ALTER TABLE strategy_orders ADD COLUMN IF NOT EXISTS position_side TEXT;
 ALTER TABLE strategy_instances DROP CONSTRAINT IF EXISTS strategy_instances_strategy_type_check;
 ALTER TABLE strategy_instances ADD CONSTRAINT strategy_instances_strategy_type_check
   CHECK (strategy_type IN ('gushi-ma', 'macd-kdj-momentum', 'ou-mean-reversion', 'ema-fractal'));
+
+-- AI 历史统一表：审核/聊天/数学分析/交易复盘全部落库，历史抽屉分页读取。
+-- 旧 ai_strategy_reviews/ai_trade_outcome_reviews 保留，启动时幂等回填本表。
+CREATE TABLE IF NOT EXISTS ai_history (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('review', 'chat', 'math', 'outcome')),
+  symbol TEXT NOT NULL DEFAULT '',
+  candle_interval TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  prompt TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  conclusion TEXT NOT NULL DEFAULT '',
+  confidence NUMERIC(8, 6),
+  model TEXT NOT NULL DEFAULT '',
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ai_history_time_idx ON ai_history (created_at DESC);
+CREATE INDEX IF NOT EXISTS ai_history_kind_time_idx ON ai_history (kind, created_at DESC);

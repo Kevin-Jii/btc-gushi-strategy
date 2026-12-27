@@ -4,6 +4,8 @@
  * 展示最近结果与历史，并提供定时自动开关 + 间隔设置（默认关，只分析不下单）。
  * 协作：结果经状态推送回流（state.ai.mathAnalysis），本组件不本地伪造结论；
  * 定时开关走全局设置接口持久化，后端按间隔自动分析并写活动日志。
+ * loading 口径：AI 分析是 scope=local，只在本卡片内局部细线动画、
+ * 不触发全屏；定时设置保存是 scope=global 仍走全屏。
  */
 import { Component } from "react";
 import type { ReactElement } from "react";
@@ -11,6 +13,7 @@ import type { DashboardState } from "../../../src/dashboard/dashboard-types.js";
 import type { ApiClient } from "../services/ApiClient.js";
 import { FormatService } from "../services/FormatService.js";
 import { DashboardStateDefaults } from "../services/DashboardStateDefaults.js";
+import { LocalLoading } from "../components/LocalLoading.js";
 
 interface AiMathAnalysisCardProps {
   state: DashboardState;
@@ -106,7 +109,9 @@ export class AiMathAnalysisCard extends Component<AiMathAnalysisCardProps, AiMat
           {!state.ai?.enabled && <span className="small muted">AI 未启用（后端配置后可用）</span>}
         </div>
 
-        {!analysis && <div className="empty">暂无 AI 数学分析，点上方按钮生成</div>}
+        {/* 局部 loading：分析期间只在本卡片内显示，不盖全屏；旧结果保留可见。 */}
+        {this.state.running && <LocalLoading label="正在 AI 数学分析…" />}
+        {!analysis && !this.state.running && <div className="empty">暂无 AI 数学分析，点上方按钮生成</div>}
         {analysis && (
           <div className="grid" style={{ gap: 8, marginTop: 12 }}>
             <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>

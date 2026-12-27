@@ -1,10 +1,10 @@
 /**
  * ErrorBoundary —— 前端渲染崩溃兜底（防黑屏）。
  * 职责：包住整个 App，子组件渲染/生命周期抛错时不让 React 把整页卸载成
- * 空白（深色主题下就是黑屏），改为显示与连接覆盖层同风格的错误卡：
+ * 空白（深色主题下就是黑屏），改为显示与连接覆盖层同风格的全屏错误页（无小方块卡片）：
  * 具体错误信息 + 「重新加载」按钮。
  * 协作：main.tsx 在 App 外层挂载本组件；样式复用 glass.css 的
- * .connection-overlay/.connection-card 令牌，深浅主题由 html[data-theme]
+ * .connection-overlay/.connection-content 令牌，深浅主题由 html[data-theme]
  * 决定（index.html 内联脚本在挂载前已定好，App 崩溃也不丢主题）。
  * 边界：只能捕获渲染期错误；事件回调、异步请求错误不经过这里，
  * 那些由各组件自己的错误提示处理。模块加载失败（JS 没跑起来）
@@ -50,11 +50,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     const stack = componentStack ? this.sanitize(componentStack.trim()) : null;
     const card: ReactElement = (
       <div className="connection-overlay is-error" role="alertdialog" aria-modal="true" aria-label="界面出错">
-        <div className="connection-card glass">
-          <div className="connection-orbit" aria-hidden="true">
-            <span className="orbit-ring" />
-            <span className="orbit-core">!</span>
-          </div>
+        <div className="connection-content">
           <h2 className="connection-title">界面出错</h2>
           <p className="connection-subtitle">页面渲染时发生错误，交易服务本身不受影响。重新加载即可恢复。</p>
           <p className="connection-error">{message}</p>
